@@ -1010,6 +1010,7 @@ function probeConverterFields(fz, clusterId, attributeId, definition = null,
   const model = definition || {};
   try {
     const result = fz.convert(model, msg, () => {}, {}, {device});
+    if (result && typeof result.catch === 'function') { result.catch(() => {}); return null; }
     if (!result || typeof result !== 'object') return null;
     return normalizeProbeData(result);
   } catch {
@@ -2457,7 +2458,7 @@ function probeCustomClusterConverter(fz, clusterDefinition, clusterId, definitio
     for (const sample of probeSamplesForAttribute(attribute)) {
       const msg = {type: 'attributeReport', data: {[attribute.name]: sample}, endpoint, device, meta: {device}};
       let published = null;
-      try { published = fz.convert(definition, msg, value => { published = value; }, {}, {device}); } catch { continue; }
+      try { published = fz.convert(definition, msg, value => { published = value; }, {}, {device}); if (published && typeof published.catch === 'function') { published.catch(() => {}); continue; } } catch { continue; }
       if (published && typeof published === 'object' && !Array.isArray(published)) observations.push({sample, published});
     }
     if (observations.length === 0) continue;
@@ -2626,7 +2627,7 @@ function probeCustomClusterConverter(fz, clusterDefinition, clusterId, definitio
       };
       let published = null;
       try {
-        published = fz.convert({meta: {}}, msg, value => { published = value; }, {}, {});
+        published = fz.convert({meta: {}}, msg, value => { published = value; }, {}, {}); if (published && typeof published.catch === 'function') { published.catch(() => {}); published = null; }
       } catch (err) {
         // Some vendor converters claim ssIasZone but require the full
         // Tuya message envelope. A failed synthetic probe must never
