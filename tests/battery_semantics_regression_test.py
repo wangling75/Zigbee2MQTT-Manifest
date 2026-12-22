@@ -46,13 +46,14 @@ def main() -> None:
         require(semantics.get("minVoltage") == 2850, f"{model}: wrong min voltage")
         require(semantics.get("maxVoltage") == 3000, f"{model}: wrong max voltage")
 
-    # WSDCGQ12LM uses genPowerCfg and the same official Lumi curve.
+    # WSDCGQ12LM: upstream converters 26.144.0 switched its curve from
+    # {min:2850,max:3000} linear to the "3V_2100" preset (curve=2).
     candidates = records.get("WSDCGQ12LM", [])
     require(candidates, "missing IR for WSDCGQ12LM")
     semantics = candidates[0].get("batterySemantics")
     require(isinstance(semantics, dict), "WSDCGQ12LM: missing battery semantics")
     require(semantics.get("curve") == 2, "WSDCGQ12LM: expected 3V_2100 curve")
-    
+
     # Modern Lumi battery definitions keep their curve in converter
     # arguments rather than meta. This is the regression that produced no
     # percentage for DJT12LM before the factory metadata bridge.
