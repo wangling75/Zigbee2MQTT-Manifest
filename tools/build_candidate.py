@@ -60,6 +60,7 @@ def run_candidate_regressions(candidate_ir: Path, bundle: Path,
         [sys.executable, "tests/run_matcher_diff.py"],
         [sys.executable, "tests/semantic_regression_test.py"],
         [sys.executable, "tests/battery_semantics_regression_test.py"],
+        [sys.executable, "tests/vm_opcode_consistency_test.py"],
     ]
     for command in commands:
         print("+", " ".join(command), flush=True)
