@@ -3228,14 +3228,20 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
 const VM_OP = {
   HALT: 0x0000,
   PUSH_CONST: 0x0001,
+  PUSH_STRING: 0x0004,
   LOAD_PROPERTY: 0x0007,
+  LOAD_PROPERTY_NAME: 0x0008,
   LOAD_ENDPOINT: 0x0009,
   MUL: 0x0012,
   DIV: 0x0013,
+  EQ: 0x0020,
+  JMP: 0x0040,
+  JMP_IF_FALSE: 0x0041,
   TUYA_WRITE: 0x0081,
 };
 
 function vmInstruction(opcode, a = 0, b = 0) {
+  if (!Number.isInteger(opcode)) throw new Error(`undefined VM opcode: ${opcode}`);
   return {opcode, flags: 0, a, b};
 }
 
