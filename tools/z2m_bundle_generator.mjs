@@ -1729,7 +1729,7 @@ function extractTuyaDatapoints(prep) {
     if (!conv || typeof conv.from !== 'function') return false;
     return safeProbeFrom(conv, true) === false && safeProbeFrom(conv, false) === true;
   };
-  const inferDatatypeFromConverter = conv => {
+  const inferDatatypeFromConverter = (conv, exposedLabels = []) => {
     if (!conv || typeof conv !== 'object') return { datatype: 'value', scale: 1.0, offset: 0.0, map: null };
     const fromStr = String(conv.from || '');
     const toStr = String(conv.to || '');
@@ -1774,7 +1774,10 @@ function extractTuyaDatapoints(prep) {
     const valueMap = {};
     let sawBooleanTo = false;
     if (typeof conv.to === 'function') {
-      const candidates = new Set(['ON', 'OFF', 'LOCK', 'UNLOCK', 'off', 'heat', 'auto', 'cool']);
+      const candidates = new Set([
+        'ON', 'OFF', 'LOCK', 'UNLOCK', 'off', 'heat', 'auto', 'cool',
+        ...exposedLabels,
+      ]);
       for (let code = 0; code <= 32; code++) {
         const converted = tryFrom(code);
         if (typeof converted === 'string' && converted.length > 0) candidates.add(converted);
@@ -1786,15 +1789,27 @@ function extractTuyaDatapoints(prep) {
       }
       for (const label of candidates) {
         try {
-          const converted = conv.to(label, { device: {} }, {});
-          if (typeof converted === 'boolean') { sawBooleanTo = true; continue; }
+          const converted = conv.to(
+            label, { device: {}, state: { state: 'ON' } }, {});
+          if (typeof converted === 'boolean') {
+            sawBooleanTo = true;
+            valueMap[label] = converted ? 1 : 0;
+            continue;
+          }
           const numeric = Number(converted && typeof converted === 'object' && 'value' in converted ? converted.value : converted);
           if (Number.isFinite(numeric) && numeric >= 0 && numeric <= 255) valueMap[label] = numeric;
         } catch {}
       }
     }
 
-    if (sawBooleanTo) return { datatype: 'bool', scale: 1.0, offset: 0.0, map: null };
+    if (sawBooleanTo) {
+      return {
+        datatype: 'bool',
+        scale: 1.0,
+        offset: 0.0,
+        map: Object.keys(valueMap).length > 0 ? valueMap : null,
+      };
+    }
 
     // Some converters (notably thermostatSystemModeAndPresetMap) return an
     // object from from() and expose their reverse mapping only through to().
@@ -1884,7 +1899,11 @@ function extractTuyaDatapoints(prep) {
       });
       continue;
     }
-    let { datatype, scale, offset, map } = inferDatatypeFromConverter(item[2]);
+    const exposedLabels = (Array.isArray(exposes)
+      ? exposes.find(exp => String(exp.property || '') === String(prop))?.values
+      : []) || [];
+    let { datatype, scale, offset, map } = inferDatatypeFromConverter(
+      item[2], exposedLabels);
     if (prop === 'system_mode' && prep.meta.tuyaThermostatSystemMode) {
       datatype = 'enum';
       map = {};
@@ -3232,6 +3251,7 @@ const VM_OP = {
   LOAD_PROPERTY: 0x0007,
   LOAD_PROPERTY_NAME: 0x0008,
   LOAD_ENDPOINT: 0x0009,
+  ADD: 0x0010,
   MUL: 0x0012,
   DIV: 0x0013,
   EQ: 0x0020,
@@ -3249,8 +3269,8 @@ function vmInstruction(opcode, a = 0, b = 0) {
 // converter remains the source of truth: this function is selected by
 // converter identity, never by model name. Commands that need runtime HSB
 // string formatting stay unsupported until the VM can express them.
-function generatePrivateDpLightToVm(prep, tz, key, endpoint = 1) {
-  const kind = privateDpLightConverterKind(tz);
+function generatePrivateDpLightToVm(prep, tz, key, endpoint = 1, kindHint = '') {
+  const kind = privateDpLightConverterKind(tz) || kindHint;
   if (!kind || !key) return null;
   const pushEndpoint = () => vmInstruction(VM_OP.LOAD_ENDPOINT);
   const pushDp = dp => vmInstruction(VM_OP.PUSH_CONST, dp);
@@ -3273,7 +3293,7 @@ function generatePrivateDpLightToVm(prep, tz, key, endpoint = 1) {
     vmInstruction(VM_OP.PUSH_CONST, fromHigh - fromLow),
     vmInstruction(VM_OP.DIV),
     vmInstruction(VM_OP.PUSH_CONST, toLow),
-    {opcode: 0x0010, flags: 0, a: 0, b: 0}, // ADD
+    vmInstruction(VM_OP.ADD),
   ];
 
   const stateKey = key === 'state' || key === 'switch';
@@ -3291,7 +3311,7 @@ function generatePrivateDpLightToVm(prep, tz, key, endpoint = 1) {
     if (kind === 'wz5' && separateWhite && key === 'brightness') return null;
     return [
       ...write(2, 0x04, [pushValue(0)]),
-      ...write(kind === 'silvercrest' ? 3 : 2, 0x02,
+      ...write(3, 0x02,
         scaleProperty(0, 255, 0, 1000)),
       vmInstruction(VM_OP.HALT),
     ];
@@ -3453,13 +3473,17 @@ for (let i = 0; i < defs.length; i++) {
   // property-dispatched VM program from the official converter keys.
   const privateDpLightEntries = [];
   if (definitionUsesPrivateDpLight(prep)) {
+    const privateDpLightKind = (Array.isArray(prep.toZigbee) ? prep.toZigbee : [])
+      .map(privateDpLightConverterKind)
+      .find(Boolean) || '';
     const seenVmProperties = new Set();
     for (const tz of (Array.isArray(prep.toZigbee) ? prep.toZigbee : [])) {
       if (!isPrivateDpLightConverter(tz)) continue;
       for (const key of (Array.isArray(tz.key) ? tz.key : [])) {
         const property = String(key || '');
         if (!property || seenVmProperties.has(property)) continue;
-        const program = generatePrivateDpLightToVm(prep, tz, property, 1);
+        const program = generatePrivateDpLightToVm(
+          prep, tz, property, 1, privateDpLightKind);
         if (!program) continue;
         seenVmProperties.add(property);
         privateDpLightEntries.push({ property, program });
@@ -3474,7 +3498,8 @@ for (let i = 0; i < defs.length; i++) {
       for (const key of (Array.isArray(tz.key) ? tz.key : [])) {
         const property = String(key || '');
         if (!property || seenVmProperties.has(property)) continue;
-        const program = generatePrivateDpLightToVm(prep, tz, property, 1);
+        const program = generatePrivateDpLightToVm(
+          prep, tz, property, 1, privateDpLightKind);
         if (!program) continue;
         seenVmProperties.add(property);
         privateDpLightEntries.push({ property, program });
