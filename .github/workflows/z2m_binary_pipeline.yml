@@ -246,5 +246,19 @@ jobs:
         with:
           path: public
 
+  # Deploy in a separate job: upload-pages-artifact and deploy-pages in
+  # the same job race the artifact list API ("No artifacts named
+  # github-pages were found" even though the upload succeeded). The job
+  # boundary gives the artifact time to become visible.
+  deploy-pages:
+    # publish already carries the should_publish/branch/PR gate; if it
+    # is skipped this job is skipped too.
+    needs: publish
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@v4
