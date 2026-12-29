@@ -407,6 +407,127 @@ def assert_light_exposes_have_rules(records: list[dict]) -> None:
     )
 
 
+GENERIC_OUTBOUND_KEYS = {
+    "scene_store", "scene_recall", "scene_add", "scene_remove",
+    "scene_remove_all", "scene_rename",
+    "read", "write", "command", "zclcommand", "reset",
+}
+
+
+def assert_no_duplicate_outbound_targets(records: list[dict]) -> None:
+    """One wire rule per target+endpoint; duplicates leave dispatch undefined."""
+    violations: list[str] = []
+    for record in records:
+        seen: dict[tuple[str, int], dict] = {}
+        for rule in record.get("toZigbee", []):
+            key = (str(rule.get("target", "")), int(rule.get("endpoint") or 0))
+            if key in seen:
+                violations.append(
+                    f"{record.get('model', '')}:{key[0]}@{key[1]} "
+                    f"{seen[key].get('cluster')}/{seen[key].get('cmd') or seen[key].get('attr')} vs "
+                    f"{rule.get('cluster')}/{rule.get('cmd') or rule.get('attr')}")
+            else:
+                seen[key] = rule
+    report_known_broken(
+        "no duplicate outbound target+endpoint rules", violations,
+        "temperature_setpoint_hold prefix-matched the _duration expose, "
+        "emitting both 0x0023 and 0x0024 for one target")
+
+
+def _has_color_expose(record: dict) -> bool:
+    for exp in record.get("exposes", []):
+        prop = str(exp.get("property") or "").lower()
+        name = str(exp.get("name") or "").lower()
+        if prop.startswith(("color_options", "color_power", "color_mode")):
+            continue
+        if (prop.startswith("color") or name.startswith("color") or
+                prop.startswith(("hue", "saturation"))):
+            return True
+    return False
+
+
+def assert_color_lights_have_color_expose(records: list[dict]) -> None:
+    """color_light needs a color expose, not just a 0x0300 client cluster
+    or accelerometer x/y axes. Expose-less LED controllers with dynamic
+    endpoints are the one legitimate exception."""
+    violations: list[str] = []
+    for record in records:
+        if record.get("category") != "color_light":
+            continue
+        if _has_color_expose(record):
+            continue
+        desc = str(record.get("description") or "").lower()
+        if not record.get("exposes") and ("led" in desc or "light" in desc):
+            continue
+        violations.append(
+            f"{record.get('model', '')}:{record.get('description', '')}")
+    report_known_broken(
+        "color_light records expose a color capability", violations,
+        "keypads/switches carrying lightingColorCtrl as a client cluster "
+        "and vibration sensors with x/y axes were classified color_light")
+
+
+def assert_unsupported_audit_is_filtered() -> None:
+    """The audit must not list universal converter keys per device."""
+    audit = NDJSON.parent / "z2m_vm_unsupported.ndjson"
+    if not audit.exists():
+        print(f"SKIP: unsupported audit not found next to IR ({audit})")
+        return
+    generic = 0
+    total = 0
+    with audit.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            total += 1
+            reason = str(json.loads(line).get("reason") or "")
+            if reason.startswith("unmodeled_to:"):
+                if reason.split(":", 1)[1] in GENERIC_OUTBOUND_KEYS:
+                    generic += 1
+    violations = []
+    if generic:
+        violations.append(f"{generic} generic-key rows of {total}")
+    if total > 40000:
+        violations.append(f"audit has {total} rows (>40000 gate)")
+    report_known_broken(
+        "unsupported audit filters generic outbound keys", violations,
+        "scene_*/read/write/command keys were audited for every device")
+
+
+def assert_cover_commands_and_tuya_raw(records: list[dict]) -> None:
+    """ZCL Window Covering: goToLiftPercentage=0x05, goToTiltPercentage=0x08.
+
+    0x04/0x07 are the uint16 goToLift/TiltValue commands; emitting them
+    for percent targets made R23 gateways reject position control.
+    Tuya coverPosition DPs are value DPs, never raw: a raw position DP
+    cannot be written by the gateway control path.
+    """
+    violations: list[str] = []
+    for record in records:
+        model = record.get("model", "")
+        for rule in record.get("toZigbee", []):
+            if rule.get("cluster") != "0x0102":
+                continue
+            target = str(rule.get("target", ""))
+            if target_has_prefix(target, "position") and rule.get("cmd") != "0x0005":
+                violations.append(f"{model}:{target}:cmd={rule.get('cmd')}")
+            if target_has_prefix(target, "tilt") and rule.get("cmd") != "0x0008":
+                violations.append(f"{model}:{target}:cmd={rule.get('cmd')}")
+        seen_dp: dict[int, list[dict]] = {}
+        for dp in record.get("tuyaDatapoints", []):
+            seen_dp.setdefault(dp.get("dp"), []).append(dp)
+            if dp.get("datatype") == "raw" and (
+                    target_has_prefix(str(dp.get("target", "")), "position") or
+                    target_has_prefix(str(dp.get("target", "")), "tilt")):
+                violations.append(f"{model}:dp{dp.get('dp')}:raw {dp.get('target')}")
+        for dp_id, rows in seen_dp.items():
+            if len(rows) > 1 and any(r.get("datatype") == "raw" for r in rows):
+                violations.append(f"{model}:dp{dp_id}:duplicate raw DP rows")
+    report_known_broken(
+        "cover percent commands are 0x05/0x08 and no raw cover DPs",
+        violations, "position used 0x04 and coverPosition DPs were raw")
+
+
 def main() -> int:
     records = load_records()
     assert_color_capabilities_are_disjoint(records)
@@ -415,6 +536,10 @@ def main() -> int:
     assert_private_dp_state_routing(records)
     assert_inbound_cct_xy_match_exposes(records)
     assert_light_exposes_have_rules(records)
+    assert_no_duplicate_outbound_targets(records)
+    assert_color_lights_have_color_expose(records)
+    assert_unsupported_audit_is_filtered()
+    assert_cover_commands_and_tuya_raw(records)
     print(
         "PASS: semantic IR checks "
         f"(records={len(records)}, color/color_temp disjoint, "
