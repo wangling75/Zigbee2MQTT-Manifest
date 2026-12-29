@@ -540,6 +540,33 @@ def main() -> int:
     assert_color_lights_have_color_expose(records)
     assert_unsupported_audit_is_filtered()
     assert_cover_commands_and_tuya_raw(records)
+    
+    # --- Review split-fix gates ---
+    pin_rules = [f"{r.get('model')}:{t.get('target')}" for r in records
+                 for t in (r.get("toZigbee") or [])
+                 if t.get("target") in ("pin_code", "user_enabled", "user_type")]
+    assert not pin_rules, f"unsafe pin composite rules must be disabled: {pin_rules[:10]}"
+    generic_cmd = [f"{r.get('model')}:{t.get('target')}" for r in records
+                   for t in (r.get("toZigbee") or [])
+                   if t.get("target") == "effect_colorloop"
+                   or str(t.get("target", "")).endswith(("_move", "_step", "_rate"))
+                   or t.get("target") in ("alert", "on_with_timed_off")]
+    assert not generic_cmd, f"generic move/step/colorloop commands must be disabled: {generic_cmd[:10]}"
+    enum_sem = [sr for r in records for sr in (r.get("semanticRules") or []) if sr.get("source") == 10]
+    log_sem = [sr for r in records for sr in (r.get("semanticRules") or []) if sr.get("source") == 11]
+    factor_sem = [sr for r in records for sr in (r.get("semanticRules") or []) if sr.get("source") == 12]
+    assert len(enum_sem) > 100, f"enumMap semantic rules missing: {len(enum_sem)}"
+    assert len(log_sem) > 50, f"logScale semantic rules missing: {len(log_sem)}"
+    assert len(factor_sem) > 100, f"meter factor semantic rules missing: {len(factor_sem)}"
+    # Acova variant must not inherit ZCL system_mode table (heat=4).
+    acova_bad = [sr for r in records if r.get("model") in ("ALCANTARA2", "TAFFETAS2/PERCALE2")
+                 for sr in (r.get("semanticRules") or [])
+                 if sr.get("source") == 10 and sr.get("target") == "system_mode"]
+    assert not acova_bad, f"Acova system_mode must not use standard enumMap: {acova_bad[:3]}"
+    # Every enumMap tz rule has a matching semantic entry.
+    enum_tz = sum(1 for r in records for t in (r.get("toZigbee") or []) if t.get("enumMap"))
+    assert enum_tz == len(enum_sem), f"enumMap tz {enum_tz} != semantic {len(enum_sem)}"
+
     print(
         "PASS: semantic IR checks "
         f"(records={len(records)}, color/color_temp disjoint, "

@@ -173,6 +173,57 @@ try {
 // can see them. Tag their results the same way. Their default path is
 // the standard ZCL light commands (Philips native control is opt-in via
 // the hue_native_control option; IKEA only adds unfreeze tracking).
+
+// illuminance()/electricityMeter() hide scale/factor choices in closures.
+// Tag factory args so logScale is only emitted for the default luxScale
+// path (custom scale functions must not get the log formula) and forced
+// meter multiplier/divisor values can be folded into rule scale.
+function tagFactoryArgs(result, metadata, tagName) {
+  for (const fz of (Array.isArray(result && result.fromZigbee) ? result.fromZigbee : [])) {
+    if (!fz || typeof fz !== 'object' || fz[tagName]) continue;
+    try { Object.defineProperty(fz, tagName, {value: metadata, enumerable: false, configurable: true}); } catch {}
+  }
+  return result;
+}
+try {
+  const meModule = await import('zigbee-herdsman-converters/lib/modernExtend');
+  const containers = [meModule.default?.modernExtend, meModule.default, meModule.modernExtend, meModule];
+  for (const container of new Set(containers)) {
+    if (!container || typeof container !== 'object') continue;
+    if (typeof container.illuminance === 'function' && !container.illuminance.__z2mArgsWrapped) {
+      const original = container.illuminance;
+      const wrapped = function(args = {}) {
+        const scale = args && typeof args === 'object' ? args.scale : undefined;
+        const metadata = {
+          scaleKind: scale === undefined ? 'default' : typeof scale,
+          scaleName: typeof scale === 'function' ? String(scale.name || '') : '',
+          scaleValue: typeof scale === 'number' ? scale : null,
+        };
+        return tagFactoryArgs(original.call(this, args), metadata, '__z2mIlluminanceArgs');
+      };
+      wrapped.__z2mArgsWrapped = true;
+      try { container.illuminance = wrapped; } catch {}
+    }
+    if (typeof container.electricityMeter === 'function' && !container.electricityMeter.__z2mArgsWrapped) {
+      const original = container.electricityMeter;
+      const wrapped = function(args = {}) {
+        const pick = v => (v && typeof v === 'object')
+          ? {multiplier: typeof v.multiplier === 'number' ? v.multiplier : null,
+             divisor: typeof v.divisor === 'number' ? v.divisor : null}
+          : null;
+        const metadata = {
+          cluster: String((args && args.cluster) || ''),
+          power: pick(args && args.power), current: pick(args && args.current),
+          voltage: pick(args && args.voltage), energy: pick(args && args.energy),
+        };
+        return tagFactoryArgs(original.call(this, args), metadata, '__z2mMeterArgs');
+      };
+      wrapped.__z2mArgsWrapped = true;
+      try { container.electricityMeter = wrapped; } catch {}
+    }
+  }
+} catch {}
+
 try {
   const philipsModule = await import('zigbee-herdsman-converters/lib/philips');
   wrapLightFactory(philipsModule.default?.m || philipsModule.m, 'light', false);
@@ -3396,7 +3447,16 @@ function probeCustomClusterConverter(fz, clusterDefinition, clusterId, definitio
         } else if (clId === 0x0406) { // Occupancy
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0406), attr: hex16(0x0000), datatype: 'uint8', scale: 1.0, offset: 0.0, target: 'occupancy' });
         } else if (clId === 0x0400) { // Illuminance
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0400), attr: hex16(0x0000), datatype: 'uint16', scale: 1.0, offset: 0.0, target: 'illuminance', logScale: 1 });
+          // logScale only for the official default luxScale path. Custom
+          // scale functions (Candeo/Schneider curves, scale:(v)=>v, ...)
+          // and untagged vendor converters must not get the log formula.
+          const illArgs = fz.__z2mIlluminanceArgs;
+          const useLog = !!illArgs && (illArgs.scaleKind === 'default' ||
+            (illArgs.scaleKind === 'function' && illArgs.scaleName === 'luxScale'));
+          const illRule = { op: 'READ_ATTRIBUTE', cluster: hex16(0x0400), attr: hex16(0x0000), datatype: 'uint16', scale: 1.0, offset: 0.0, target: 'illuminance' };
+          if (useLog) illRule.logScale = 1;
+          else if (illArgs && illArgs.scaleKind === 'number' && illArgs.scaleValue) illRule.scale = illArgs.scaleValue;
+          addRule(illRule);
         } else if (clId === 0x040D) { // msCO2
           // Official fz.co2: measuredValue is a SINGLE_PREC fraction of 1,000,000.
           // Floor after scaling to match ZHC exactly.
@@ -3434,11 +3494,34 @@ function probeCustomClusterConverter(fz, clusterDefinition, clusterId, definitio
           // on the correct 16-bit wire type.
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0001), attr: hex16(0x0020), datatype: 'uint8', scale: 100.0, offset: 0.0, target: 'voltage', invalidValue: 255 });
         } else if (clId === 0x0B04) { // Electrical Measurement
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0B04), attr: hex16(0x050B), datatype: 'int16', scale: 1.0, offset: 0.0, target: 'power' });
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0B04), attr: hex16(0x0505), datatype: 'uint16', scale: 1.0, offset: 0.0, target: 'voltage' });
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0B04), attr: hex16(0x0508), datatype: 'uint16', scale: 0.001, offset: 0.0, target: 'current' });
+          // Device-reported multiplier/divisor: forced factory values fold
+          // into scale (pure bundle); otherwise a factor descriptor is
+          // serialized via semanticRules for firmware to read/cache
+          // ac*Multiplier/ac*Divisor. assumedDivisor preserves today's
+          // fixed-scale behaviour until firmware reads the real factor.
+          const meterArgs = fz.__z2mMeterArgs || {};
+          const meterRule = (attr, datatype, baseScale, target, forced, multAttr, divAttr, assumedDivisor) => {
+            const rule = { op: 'READ_ATTRIBUTE', cluster: hex16(0x0B04), attr: hex16(attr), datatype, scale: baseScale, offset: 0.0, target };
+            if (forced && (forced.multiplier !== null || forced.divisor !== null)) {
+              rule.scale = baseScale * (forced.multiplier ?? 1) * assumedDivisor / (forced.divisor ?? assumedDivisor);
+            } else {
+              rule.factor = {cluster: 0x0B04, multiplierAttr: multAttr, divisorAttr: divAttr, assumedMultiplier: 1, assumedDivisor};
+            }
+            addRule(rule);
+          };
+          meterRule(0x050B, 'int16', 1.0, 'power', meterArgs.power, 0x0604, 0x0605, 1);
+          meterRule(0x0505, 'uint16', 1.0, 'voltage', meterArgs.voltage, 0x0600, 0x0601, 1);
+          meterRule(0x0508, 'uint16', 0.001, 'current', meterArgs.current, 0x0602, 0x0603, 1000);
         } else if (clId === 0x0702) { // Metering
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0702), attr: hex16(0x0000), datatype: 'uint48', scale: 0.001, offset: 0.0, target: 'energy' });
+          const meterArgs = fz.__z2mMeterArgs || {};
+          const energyRule = { op: 'READ_ATTRIBUTE', cluster: hex16(0x0702), attr: hex16(0x0000), datatype: 'uint48', scale: 0.001, offset: 0.0, target: 'energy' };
+          const forcedEnergy = meterArgs.energy;
+          if (forcedEnergy && (forcedEnergy.multiplier !== null || forcedEnergy.divisor !== null)) {
+            energyRule.scale = 0.001 * (forcedEnergy.multiplier ?? 1) * 1000 / (forcedEnergy.divisor ?? 1000);
+          } else {
+            energyRule.factor = {cluster: 0x0702, multiplierAttr: 0x0301, divisorAttr: 0x0302, assumedMultiplier: 1, assumedDivisor: 1000};
+          }
+          addRule(energyRule);
         } else if (clId === 0x0101) { // Door Lock
           // Only a converter that decodes the standard lockState attribute
           // can use the standard Door Lock path. Aqara converters use this
@@ -3578,6 +3661,20 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
   const exposeValues = prop => {
     const exp = exposeByProperty.get(String(prop || ''));
     return exp && Array.isArray(exp.values) ? exp.values.map(String) : [];
+  };
+  // Device-level enum map: only the values this device actually exposes,
+  // and only for the standard official converter (vendor variants such as
+  // Acova system_mode off=0/heat=1 must not inherit the ZCL table).
+  // Returns null when any exposed value is outside the standard table.
+  const deviceEnumMap = (prop, standardMap) => {
+    const values = exposeValues(prop);
+    if (values.length === 0) return {...standardMap};
+    const map = {};
+    for (const value of values) {
+      if (!(value in standardMap)) return null;
+      map[value] = standardMap[value];
+    }
+    return map;
   };
   const hasExposeFamily = base => exposes.some(exp => {
     const prop = String(exp && exp.property || '');
@@ -4017,14 +4114,22 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
             addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x0024), datatype: 'uint16', scale: 1.0 });
           }
         } else if (key === 'system_mode') {
-          if (!tuyaAllTargets.has(target)) {
-            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x001C), datatype: 'enum8', scale: 1.0, enumMap: {off:0,auto:1,cool:3,heat:4,emergency_heating:5,precooling:6,fan_only:7,dry:8,sleep:9} });
+          const enumMap = officialKey === 'thermostat_system_mode'
+            ? deviceEnumMap('system_mode', {off:0,auto:1,cool:3,heat:4,emergency_heating:5,precooling:6,fan_only:7,dry:8,sleep:9})
+            : null;
+          if (tuyaAllTargets.has(target)) {
+            // Represented by the Tuya DP table.
+          } else if (enumMap) {
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x001C), datatype: 'enum8', scale: 1.0, enumMap });
+          } else {
+            auditUnsupportedOutbound(key, officialKey);
           }
         } else if (key === 'fan_mode') {
           if (tuyaAllTargets.has(target)) {
             // Represented by the Tuya DP table.
-          } else if (clusterIds.has(0x0202) || officialKey === 'fan_mode') {
-            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0202), attr: hex16(0x0000), datatype: 'enum8', scale: 1.0, enumMap: {off:0,low:1,medium:2,high:3,on:4,auto:5,smart:6} });
+          } else if (officialKey === 'fan_mode' &&
+                     deviceEnumMap('fan_mode', {off:0,low:1,medium:2,high:3,on:4,auto:5,smart:6})) {
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0202), attr: hex16(0x0000), datatype: 'enum8', scale: 1.0, enumMap: deviceEnumMap('fan_mode', {off:0,low:1,medium:2,high:3,on:4,auto:5,smart:6}) });
           } else {
             // Vendor fan modes (manu cluster / custom converter) have no
             // standard fanMode attribute to write.
@@ -4045,15 +4150,12 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
             auditUnsupportedOutbound(key, officialKey);
           }
         } else if (key === 'pin_code' || key === 'user_enabled' || key === 'user_type') {
-          if (isDoorLock) {
-            // closuresDoorLock setPinCode / setUserStatus / setUserType.
-            // The user selector is a composite field of the same payload.
-            const cmd = key === 'pin_code' ? 0x05 : (key === 'user_enabled' ? 0x09 : 0x14);
-            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0101),
-              cmd: hex16(cmd), cmd_on: hex16(cmd), cmd_off: hex16(cmd), scale: 1.0 });
-          } else {
-            auditUnsupportedOutbound(key, officialKey);
-          }
+          // DISABLED: setPinCode/setUserStatus/setUserType need composite
+          // payloads (userid+status+type+octet PIN) the generic COMMAND
+          // path cannot assemble; a bare opcode sends a wrong payload.
+          // Re-enable only with firmware composite encoding. Audited so
+          // the missing write path stays visible.
+          auditUnsupportedOutbound(key, officialKey);
         } else if (key === 'auto_relock_time' && isDoorLock) {
           addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0101), attr: hex16(0x0023), datatype: 'uint32', scale: 1.0 });
         } else if (key === 'sound_volume' && isDoorLock) {
@@ -4077,7 +4179,10 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
           } else if (officialKey === 'effect' ||
                      (values.length > 0 && values.every(value => standardEffects.includes(value)))) {
             // genIdentify triggerEffect.
-            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0003), cmd: hex16(0x40), cmd_on: hex16(0x40), cmd_off: hex16(0x40), scale: 1.0 }); if (values.includes('colorloop')) addRule({ op:'COMMAND', target:'effect_colorloop', endpoint, cluster:hex16(0x0300), cmd:hex16(0x01), cmd_on:hex16(0x01), cmd_off:hex16(0x03), scale:1.0 });
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0003), cmd: hex16(0x40), cmd_on: hex16(0x40), cmd_off: hex16(0x40), scale: 1.0 });
+            // effect_colorloop DISABLED: MoveColorLoop/StopColorLoop take
+            // no generic payload; the generic COMMAND path would append
+            // wrong bytes. Needs dedicated firmware encoding.
           } else {
             // Hue/vendor effects live on manufacturer clusters.
             auditUnsupportedOutbound(key, officialKey);
@@ -4091,15 +4196,18 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
                      (values.length > 0 && values.every(value => standardValues.includes(value)) &&
                       !clusterIds.has(0xFCC0))) {
             // genOnOff startUpOnOff (off=0, on=1, toggle=2, previous=255).
-            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0006), attr: hex16(0x4003), datatype: 'enum8', scale: 1.0, enumMap: {off:0,on:1,toggle:2,previous:255} });
+            const enumMap = deviceEnumMap('power_on_behavior', {off:0,on:1,toggle:2,previous:255});
+            if (enumMap) addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0006), attr: hex16(0x4003), datatype: 'enum8', scale: 1.0, enumMap });
+            else auditUnsupportedOutbound(key, officialKey);
           } else {
             auditUnsupportedOutbound(key, officialKey);
           }
         } else if (/^(brightness|color_temp|hue|saturation)_(move|step|rate)$/.test(key) || key==='on_with_timed_off' || key==='alert') {
-          const fam = key.startsWith('color_temp')?'color_temp':key.split('_')[0];
-          const cl = fam==='brightness'?0x0008:(fam==='color_temp'||fam==='hue'||fam==='saturation')?0x0300:(key==='alert'?0x0003:0x0006);
-          const cmd = key==='alert'?0x40:key==='on_with_timed_off'?0x42:key.endsWith('_move')?(fam==='brightness'?0x01:fam==='color_temp'?0x4B:fam==='hue'?0x01:0x04):key.endsWith('_step')?(fam==='brightness'?0x02:fam==='color_temp'?0x4C:fam==='hue'?0x02:0x05):0x00;
-          addRule({ op:'COMMAND', target, endpoint, cluster:hex16(cl), cmd:hex16(cmd), cmd_on:hex16(cmd), cmd_off:hex16(cmd), scale:1.0 });
+          // DISABLED: move/step/rate/alert/on_with_timed_off each need a
+          // dedicated payload layout (mode/rate/transition, step size,
+          // on-time...). Generic COMMAND would send wrong bytes; audited
+          // until firmware gains dedicated encoding for this family.
+          auditUnsupportedOutbound(key, officialKey);
         } else {
           // preset (no ZCL attribute; converters remap setpoints/mode),
           // user (lock composite selector), child_lock and every other
@@ -4382,6 +4490,36 @@ for (let i = 0; i < defs.length; i++) {
   );
   const batterySemantics = extractBatterySemantics(prep, exposes, clusterIds);
   const semanticRules = await extractLumiSemanticRules(prep, exposes, batterySemantics);
+  // Serialize enumMap/logScale/factor through the existing semantic table
+  // (compiler writes map JSON string) instead of dropping them:
+  //   source 10 transform enum  -> tz WRITE_ATTRIBUTE enum code map
+  //   source 11 transform log10 -> fz illuminance lux formula
+  //   source 12 transform factor-> fz meter multiplier/divisor descriptor
+  // Firmware must consume these; old firmware ignores unknown sources.
+  for (const rule of toZigbeeIR) {
+    if (rule.enumMap && typeof rule.enumMap === 'object') {
+      semanticRules.push({source: 10, tag: Number.parseInt(String(rule.attr || '0'), 16) || 0,
+        target: String(rule.target || ''), transform: 'enum', flags: 0,
+        scale: 1.0, offset: 0.0, rangeMin: 0, rangeMax: 0,
+        map: {cluster: rule.cluster, endpoint: rule.endpoint || 0, values: rule.enumMap}});
+    }
+  }
+  for (const rule of fromZigbeeIR) {
+    if (rule.logScale) {
+      semanticRules.push({source: 11, tag: 0x0000, target: String(rule.target || ''),
+        transform: 'log10', flags: 0, scale: 1.0, offset: 0.0, rangeMin: 0, rangeMax: 0,
+        map: {cluster: rule.cluster, formula: 'lux=raw==0?0:10^((raw-1)/10000)'}});
+    }
+    if (rule.factor) {
+      semanticRules.push({source: 12, tag: Number.parseInt(String(rule.attr || '0'), 16) || 0,
+        target: String(rule.target || ''), transform: 'factor', flags: 0,
+        scale: rule.scale, offset: 0.0, rangeMin: 0, rangeMax: 0,
+        map: {cluster: hex16(rule.factor.cluster), multiplierAttr: hex16(rule.factor.multiplierAttr),
+          divisorAttr: hex16(rule.factor.divisorAttr),
+          assumedMultiplier: rule.factor.assumedMultiplier, assumedDivisor: rule.factor.assumedDivisor,
+          formula: 'value=raw*scale*(multiplier/assumedMultiplier)*(assumedDivisor/divisor)'}});
+    }
+  }
 
   // Private Tuya DP lights use ordered mode/value writes. Build a
   // property-dispatched VM program from the official converter keys.

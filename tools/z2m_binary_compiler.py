@@ -53,6 +53,10 @@ VM_CAPABILITY_IAS_SEMANTICS = 0x0200
 VM_CAPABILITY_SEMANTIC_IR = 0x0400
 VM_CAPABILITY_EXPOSES = 0x0800
 VM_CAPABILITY_REPORTING_EXTENDED = 0x1000
+# Semantic-table extensions (source 10/11/12: enum code maps, illuminance
+# log10, meter factor) are additive: deliberately NOT required-capability
+# bits, so old firmware loads the bundle and pure-bundle fixes apply while
+# the new semantics stay inert until firmware consumes them.
 EXPOSE_FLAG_MIN = 0x01
 EXPOSE_FLAG_MAX = 0x02
 EXPOSE_META_CONFIG = 0x01
@@ -894,6 +898,7 @@ class BinaryBundleBuilderV4:
                 transform = {
                     "identity": 0, "linear": 1, "boolean": 2, "enum": 3,
                     "lumi_contact": 4, "lumi_battery": 5,
+                    "log10": 6, "factor": 7,
                 }.get(transform_name, 0)
                 semantic_entries.append(struct.pack(
                     "<BBBBHHIf f f f I".replace(" ", ""),
@@ -1115,6 +1120,11 @@ class BinaryBundleBuilderV4:
                     pad8 |= 0x20
                 if fz.get("airQualityBuckets"):
                     pad8 |= 0x40
+                # Bit 6 is cluster-scoped: on msIlluminanceMeasurement
+                # (0x0400) it marks the log10 lux formula; the full
+                # descriptor is semantic source 11 / transform log10.
+                if fz.get("logScale") and cl == 0x0400:
+                    pad8 |= 0x40
                 if fz.get("round") == "floor":
                     pad8 |= 0x80
                 # Bit 3 marks a derived output that shares the raw value of
@@ -1148,6 +1158,11 @@ class BinaryBundleBuilderV4:
                 # fromZigbee pad8 layout: bit 4 is meta.coverInverted.
                 # It was previously dropped for outbound cover rules.
                 tz_flags = 0x10 if tz.get("coverInverted") else 0
+                # Bit 5: enum code map present in semantic table
+                # (source 10, transform enum, map.values). Firmware must
+                # translate the enum label through it, never by index.
+                if isinstance(tz.get("enumMap"), dict) and tz.get("enumMap"):
+                    tz_flags |= 0x20
                 tz_bytes = struct.pack(
                     "<BBHHBBIfBBBB",
                     op, ep, cl, cmd, cmd_on, cmd_off, tgt_off, scale,
