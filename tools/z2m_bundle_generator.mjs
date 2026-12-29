@@ -96,6 +96,92 @@ try {
   }
 } catch {}
 
+// modernExtend.light() returns the shared tz.light_* converters, but many
+// vendor light factories wrap it and then replace, clone, or intercept
+// those converters (Gledopto/Control4 delegate by name, Philips intercepts
+// every core key behind a closure, IKEA clones each converter to add
+// unfreeze tracking). The replacements are not the shared tz.light_*
+// objects, so identity lookup in zhc.toZigbee cannot recognize them and
+// their brightness/color_temp/color keys were dropped as "non-ZCL" by the
+// guard in generateToZigbeeIR(). Tag light-factory results before any
+// device module is loaded (same pattern as the Tuya/lumi tagging above).
+// The tag is metadata only; the converter itself is untouched. If the
+// same converter object is ever reused with different light() arguments,
+// mark the captured args ambiguous so mode hints are never taken from
+// them. Vendor wrappers that call modernExtend.light() internally pass
+// markAmbiguous=false: the shared converters they keep were already
+// tagged by the inner call with the same light configuration, and only
+// their fresh intercept/clone converters need the outer tag (which also
+// preserves wrapper-only args such as IKEA colorTemp.viaColor).
+function tagModernLightConverters(result, args, markAmbiguous) {
+  let argsKey = '';
+  try { argsKey = JSON.stringify(args || {}); } catch { argsKey = ''; }
+  for (const tz of (Array.isArray(result && result.toZigbee) ? result.toZigbee : [])) {
+    if (!tz || typeof tz !== 'object') continue;
+    const existing = tz.__z2mModernLight;
+    if (existing) {
+      if (markAmbiguous && existing.argsKey !== argsKey) existing.ambiguous = true;
+      continue;
+    }
+    try {
+      Object.defineProperty(tz, '__z2mModernLight', {
+        value: {
+          args: args && typeof args === 'object' ? { ...args } : {},
+          argsKey,
+          ambiguous: false,
+        },
+        enumerable: false,
+        configurable: true,
+      });
+    } catch {}
+  }
+  return result;
+}
+
+function wrapLightFactory(container, property, markAmbiguous) {
+  if (!container || (typeof container !== 'object' && typeof container !== 'function')) return;
+  if (typeof container[property] !== 'function') return;
+  if (container[property].__z2mModernLightWrapped) return;
+  const original = container[property];
+  const wrapped = function(args = {}) {
+    return tagModernLightConverters(original.call(this, args), args, markAmbiguous);
+  };
+  wrapped.__z2mModernLightWrapped = true;
+  try { container[property] = wrapped; } catch {}
+}
+
+try {
+  const modernExtendModule = await import('zigbee-herdsman-converters/lib/modernExtend');
+  // lib/modernExtend exports the factories directly (no .modernExtend
+  // object); the CJS exports object is .default, and device modules read
+  // m.light from that same object at definition time. The ESM namespace
+  // itself is read-only, so wrapping it is a no-op kept for safety.
+  const containers = [
+    modernExtendModule.modernExtend,
+    modernExtendModule.default?.modernExtend,
+    modernExtendModule.default,
+    modernExtendModule,
+  ];
+  for (const container of new Set(containers)) {
+    wrapLightFactory(container, 'light', true);
+  }
+} catch {}
+
+// Philips and IKEA light factories intercept/clone the standard
+// converters behind closures whose source never names the delegate, so
+// neither identity lookup nor source recognition (standardZclLightKey)
+// can see them. Tag their results the same way. Their default path is
+// the standard ZCL light commands (Philips native control is opt-in via
+// the hue_native_control option; IKEA only adds unfreeze tracking).
+try {
+  const philipsModule = await import('zigbee-herdsman-converters/lib/philips');
+  wrapLightFactory(philipsModule.default?.m || philipsModule.m, 'light', false);
+} catch {}
+try {
+  const ikeaModule = await import('zigbee-herdsman-converters/lib/ikea');
+  wrapLightFactory(ikeaModule.default, 'ikeaLight', false);
+} catch {}
+
 
 const outDir = process.argv[2] || 'build_ir';
 fs.mkdirSync(outDir, { recursive: true });
@@ -1211,16 +1297,92 @@ function routePropertyForExpose(exp, endpoints, meta) {
   return { property: endpointProperty(raw, endpointName, meta), endpoint: endpointId };
 }
 
-function propertyMatchesExpose(exposeProperty, baseProperty) {
+// Some definitions carry the endpoint only in the property suffix
+// (brightness_rgb, color_white, x_rgb) and leave expose.endpoint empty.
+// Recover the physical endpoint from the endpoint map so inbound and
+// outbound light rules do not collapse onto endpoint 0 ("any").
+function exposeRouteWithEndpoint(exp, endpoints, meta) {
+  const route = routePropertyForExpose(exp, endpoints, meta);
+  if (route.endpoint) return route;
+  const property = String(route.property || '');
+  for (const [name, id] of Object.entries(endpoints || {})) {
+    if (name && name !== 'default' && property.endsWith(`_${name}`)) {
+      return { property, endpoint: Number(id) || 0 };
+    }
+  }
+  const gang = property.match(/_l([1-9][0-9]*)$/);
+  if (gang) {
+    const ids = sortedEndpointIds(endpoints);
+    const endpoint = ids.length > 1 ? ids[Number(gang[1]) - 1] : 0;
+    if (endpoint) return { property, endpoint };
+  }
+  return route;
+}
+
+// Expose routes for one light capability, deduplicated by
+// property+endpoint. The predicate decides capability from the expose
+// name/property; this only resolves routing.
+function lightExposeRoutes(exposes, endpoints, meta, predicate) {
+  const routes = [];
+  const seen = new Set();
+  for (const exp of (Array.isArray(exposes) ? exposes : [])) {
+    if (!predicate(exp)) continue;
+    const route = exposeRouteWithEndpoint(exp, endpoints, meta);
+    if (!route.property) continue;
+    const key = `${route.property}:${route.endpoint}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    routes.push(route);
+  }
+  return routes;
+}
+
+// Endpoint suffix of a color property: color_rgb -> rgb,
+// color_xy_l1 -> l1, x_white -> white, plain color/x -> ''.
+function endpointSuffixForLightProperty(property) {
+  const actual = String(property || '');
+  for (const base of ['color_xy', 'color_hs', 'color', 'x', 'y']) {
+    if (actual === base) return '';
+    if (actual.startsWith(`${base}_`)) return actual.slice(base.length + 1);
+  }
+  return '';
+}
+
+function propertyMatchesExpose(exposeProperty, baseProperty, exposeName) {
   const actual = String(exposeProperty || '');
   const base = String(baseProperty || '');
+  const name = typeof exposeName === 'string' ? exposeName : '';
   // Color and color-temperature are separate capabilities even though
   // color_temp starts with the color prefix. Treat both families as exact
   // namespaces so a CCT expose never receives a moveToColor command.
   if (base === 'color' || base === 'color_xy' || base === 'color_hs') {
-    return colorExposeMatches(actual);
+    return colorExposeMatches(actual, name);
   }
-  if (base === 'color_temp') {
+  if (base === 'color_temp' || base === 'color_temp_percent') {
+    // color_temp_startup is a separate capability (attribute 0x4010),
+    // never a moveToColorTemp target.
+    if (actual.startsWith('color_temp_startup')) return false;
+    if (/^color_temp_(?:down|up)_step_size(?:_|$)/.test(actual)) return false;
+    if (name && name !== actual && name !== 'color_temp' && name !== 'color_temp_percent') {
+      return false;
+    }
+    return actual === base || actual.startsWith(`${base}_`);
+  }
+  if (base === 'color_temp_startup') {
+    if (name && name !== actual && name !== 'color_temp_startup') return false;
+    return actual === base || actual.startsWith(`${base}_`);
+  }
+  if (base === 'brightness' || base === 'brightness_percent') {
+    // Endpoint variants keep name="brightness" (brightness_rgb). Config
+    // exposes such as brightness_start/brightness_min share the prefix
+    // but are not the level capability.
+    if (/^brightness(?:_percent)?_(?:start|end|min|max|curve|level|state|value|standby|day|night|on|off|module_enable|operations_mode|steady_mode)(?:_|$)/.test(actual)) {
+      return false;
+    }
+    if (/^brightnessLevel/.test(actual)) return false;
+    if (name && name !== actual && !/^brightness(?:_percent|_\d+)?$/.test(name)) {
+      return false;
+    }
     return actual === base || actual.startsWith(`${base}_`);
   }
   return actual === base || actual.startsWith(`${base}_`);
@@ -1230,17 +1392,37 @@ function propertyMatchesExpose(exposeProperty, baseProperty) {
 // color_temp_l2 look like a color/XY property because it starts with
 // "color_". Keep the two capabilities disjoint so a CCT endpoint is
 // never given a moveToColor command or a HomeKit Hue/Saturation pair.
-function colorExposeMatches(exposeProperty) {
+// Named endpoints publish color_rgb/color_white/color_led/color_top/...
+// with expose name color_xy (or color_hs), so any color_<endpoint>
+// property counts unless it is a known non-color capability.
+function colorExposeMatches(exposeProperty, exposeName) {
   const actual = String(exposeProperty || '');
-  return actual === 'color' ||
-    actual === 'color_xy' ||
-    actual === 'color_hs' ||
-    /^color_(?:xy|hs)(?:_|$)/.test(actual) ||
-    /^color_l[1-9][0-9]*$/.test(actual);
+  const name = typeof exposeName === 'string' ? exposeName : '';
+  if (name && name !== actual && !['color', 'color_xy', 'color_hs'].includes(name)) {
+    return false;
+  }
+  if (/^color_(?:temp|options|power_on_behavior|temperature|mode|loop)(?:_|$)/.test(actual)) {
+    return false;
+  }
+  return actual === 'color' || /^color_[a-z0-9]+(?:_[a-z0-9]+)*$/.test(actual);
 }
 
-function colorHSExposeMatches(exposeProperty) {
+// x/y children of a color_xy composite, including named-endpoint forms
+// (x_rgb, y_white). Accelerometer-style x_axis/y_axis sensor properties
+// are not color coordinates.
+function colorXYChildMatches(exposeProperty, exposeName) {
   const actual = String(exposeProperty || '');
+  const name = typeof exposeName === 'string' ? exposeName : '';
+  if (/^[xy]_axis(?:_|$)/.test(actual)) return false;
+  if (name === 'x' || name === 'y') return /^[xy](?:_|$)/.test(actual);
+  if (name && name !== actual) return false;
+  return /^[xy](?:_[a-z0-9]+(?:_[a-z0-9]+)*)?$/.test(actual);
+}
+
+function colorHSExposeMatches(exposeProperty, exposeName) {
+  const actual = String(exposeProperty || '');
+  const name = typeof exposeName === 'string' ? exposeName : '';
+  if (name === 'color_hs') return colorExposeMatches(actual, name);
   return actual === 'color_hs' || /^color_hs(?:_|$)/.test(actual);
 }
 
@@ -1262,6 +1444,7 @@ function isOfficialZclLightKey(key) {
     'light_colortemp',
     'light_color_colortemp',
     'light_color_and_colortemp_via_color',
+    'light_colortemp_startup',
     'light_onoff_brightness',
   ].includes(String(key || ''));
 }
@@ -1274,6 +1457,68 @@ function usesHueAndSaturation(meta) {
 }
 function usesEnhancedHue(meta) {
   return !!(meta && meta.supportsEnhancedHue === true);
+}
+
+// modernExtend.light() converters are tagged at the factory (see top of
+// file). They implement the standard ZCL light commands but are not the
+// shared tz.light_* objects, so identity lookup alone misses them.
+function modernLightTag(tz) {
+  return tz && tz.__z2mModernLight ? tz.__z2mModernLight : null;
+}
+function isModernLightConverter(tz) {
+  return !!modernLightTag(tz);
+}
+// Mode hints from light() arguments are only trusted when the converter
+// object was never reused with different arguments.
+function modernLightArgFlag(tz, check) {
+  const tag = modernLightTag(tz);
+  if (!tag || tag.ambiguous || !tag.args) return false;
+  try { return check(tag.args) === true; } catch { return false; }
+}
+
+// Fallback recognition for standard ZCL light converters that are neither
+// shared tz.light_* objects nor factory-tagged. Two shapes qualify:
+//   * the convertSet body issues the standard cluster command itself
+//     (the ZCL cluster name is genLevelCtrl, not genLevelControl), or
+//   * it delegates to an official light converter by name, including
+//     vendor-prefixed delegates such as gledopto_light_colortemp
+//     (substring match on "<name>.convertSet" covers the prefix, and
+//     cannot match a longer converter name because the next character
+//     there is "_" rather than ".").
+// Vendor DP converters (Tuya factory, WZ5/Silvercrest, and any converter
+// whose body sends Tuya data points) never qualify, so their
+// brightness/color keys cannot leak a ZCL command.
+function standardZclLightKey(tz, key) {
+  if (!tz || tz.__z2mTuyaDpFactory || isPrivateDpLightConverter(tz)) return false;
+  const src = String(tz.convertSet || '');
+  if (src.includes('sendDataPoint')) return false;
+  const delegatesTo = (...names) => names.some(name =>
+    src.includes(`${name}.convertSet`) || src.includes(`${name}?.convertSet`));
+  switch (String(key || '')) {
+    case 'brightness':
+    case 'brightness_percent':
+      return ((src.includes('genLevelCtrl') || src.includes('genLevelControl')) &&
+        /moveToLevel/.test(src)) ||
+        delegatesTo('light_onoff_brightness');
+    case 'color_temp':
+    case 'color_temp_percent':
+      return (src.includes('lightingColorCtrl') &&
+        /moveToColorTemp|moveToColor\b/.test(src)) ||
+        delegatesTo('light_colortemp', 'light_color_colortemp',
+          'light_color_and_colortemp_via_color');
+    case 'color_temp_startup':
+      return (src.includes('lightingColorCtrl') && src.includes('colorTempStartup')) ||
+        delegatesTo('light_colortemp_startup');
+    case 'color':
+    case 'color_xy':
+    case 'color_hs':
+      return (src.includes('lightingColorCtrl') &&
+        /moveToColor\b|moveToHueAndSaturation|enhancedMoveToHueAndSaturation/.test(src)) ||
+        delegatesTo('light_color', 'light_color_colortemp',
+          'light_color_and_colortemp_via_color');
+    default:
+      return false;
+  }
 }
 
 // Key names are not unique: private legacy converters such as Tuya WZ5 and
@@ -1304,7 +1549,8 @@ function definitionUsesPrivateDpLight(prep) {
 function propertySetHasColorXY(properties) {
   return [...properties].some(prop =>
     colorExposeMatches(prop) ||
-    prop === 'hue' || prop === 'saturation' || prop === 'x' || prop === 'y');
+    colorXYChildMatches(prop) ||
+    /^(?:hue|saturation)(?:_|$)/.test(prop));
 }
 
 // Resolve the public property and physical endpoint for standard ZCL rules.
@@ -1432,11 +1678,25 @@ function classifyCategory(exposesList, descStr = '', clusterIds = new Set()) {
   // command events (action), so cluster presence alone must not decide
   // the category or expose a synthetic state.
   const hasAction = props.has('action');
+  // Light capabilities are name-aware: brightness_start is config, and
+  // x_axis/y_axis are accelerometer axes, not color coordinates.
+  const hasBrightnessCapability = exposes.some(e =>
+    propertyMatchesExpose(
+      String(e && e.property || '').toLowerCase(), 'brightness',
+      String(e && e.name || '').toLowerCase()));
+  const hasColorCapability = exposes.some(e => {
+    const prop = String(e && e.property || '').toLowerCase();
+    const name = String(e && e.name || '').toLowerCase();
+    return propertyMatchesExpose(prop, 'color_temp', name) ||
+      colorExposeMatches(prop, name) ||
+      colorXYChildMatches(prop, name) ||
+      /^(?:hue|saturation)(?:_|$)/.test(prop);
+  });
   const hasStateSemantic = hasPropFamily(
-    'state', 'switch', 'brightness', 'color_temp', 'color_xy',
+    'state', 'switch',
     'position', 'cover', 'lock_state',
     'occupied_heating_setpoint', 'current_heating_setpoint', 'system_mode'
-  );
+  ) || hasBrightnessCapability || hasColorCapability;
   if (hasAction && !hasStateSemantic) return 'remote_control';
   // Garage-door openers expose a door contact plus a trigger command, not
   // a WindowCovering position. Keep this identity semantic (not model
@@ -1460,12 +1720,12 @@ function classifyCategory(exposesList, descStr = '', clusterIds = new Set()) {
   // properties are already flattened by parseExposes(), so classify
   // from those capabilities rather than the composite's empty property.
   if (hasLightComposite) {
-    if (hasPropFamily('color_xy', 'color_temp', 'hue', 'saturation', 'x', 'y')) return 'color_light';
-    if (hasPropFamily('brightness')) return 'dimmable_light';
+    if (hasColorCapability) return 'color_light';
+    if (hasBrightnessCapability) return 'dimmable_light';
     return 'on_off_light';
   }
-  if (clusterIds.has(0x0300) || hasPropFamily('color_xy', 'color_temp', 'hue', 'saturation', 'x', 'y')) return 'color_light';
-  if (clusterIds.has(0x0008) || hasPropFamily('brightness')) return 'dimmable_light';
+  if (clusterIds.has(0x0300) || hasColorCapability) return 'color_light';
+  if (clusterIds.has(0x0008) || hasBrightnessCapability) return 'dimmable_light';
   if (hasProp('water_leak', 'waterleak') || descHas('water leak', 'waterleak')) return 'water_leak_sensor';
   if (hasProp('smoke') || descHas('smoke detector', 'smoke alarm')) return 'smoke_sensor';
   if (clusterIds.has(0x0406) || hasProp('occupancy', 'presence', 'motion')) return 'occupancy_sensor';
@@ -1729,22 +1989,33 @@ function extractTuyaDatapoints(prep) {
     if (!conv || typeof conv.from !== 'function') return false;
     return safeProbeFrom(conv, true) === false && safeProbeFrom(conv, false) === true;
   };
-  const inferDatatypeFromConverter = (conv, exposedLabels = []) => {
-    if (!conv || typeof conv !== 'object') return { datatype: 'value', scale: 1.0, offset: 0.0, map: null };
+  const inferDatatypeFromConverter = (conv, exposedLabels = [], expose = null) => {
+    if (!conv || typeof conv !== 'object') {
+      return { datatype: 'value', scale: 1.0, offset: 0.0, map: null, unsupported: 'no_converter' };
+    }
     const fromStr = String(conv.from || '');
     const toStr = String(conv.to || '');
+    const exposeType = String(expose && expose.type || '').toLowerCase();
 
     // Async converters can reject after the synchronous try/catch returns,
     // which would crash the whole extraction. Their payloads are also
     // device-specific, so skip them rather than guessing.
     const isAsync = fn => !!fn && fn.constructor && fn.constructor.name === 'AsyncFunction';
     if (isAsync(conv.from) || isAsync(conv.to)) {
-      return { datatype: 'value', scale: 1.0, offset: 0.0, map: null };
+      return { datatype: 'value', scale: 1.0, offset: 0.0, map: null, unsupported: 'async_from' };
     }
 
     const tryFrom = code => {
       try {
         return conv.from(code, { device: {} }, {}, () => {});
+      } catch {
+        return undefined;
+      }
+    };
+    const tryTo = value => {
+      if (typeof conv.to !== 'function') return undefined;
+      try {
+        return conv.to(value, { device: {}, state: { state: 'ON' } }, {});
       } catch {
         return undefined;
       }
@@ -1756,15 +2027,149 @@ function extractTuyaDatapoints(prep) {
     if (invertedBool) {
       return { datatype: 'bool', scale: -1.0, offset: 1.0, map: null };
     }
-    if (typeof tryFrom(1) === 'boolean') return { datatype: 'bool', scale: 1.0, offset: 0.0, map: null };
+    if (typeof tryFrom(1) === 'boolean' && typeof tryFrom(0) === 'boolean') {
+      return { datatype: 'bool', scale: 1.0, offset: 0.0, map: null };
+    }
 
-    // Modern DP converters are fresh closures, so reference equality with
-    // tuya.valueConverter.* never matches. Probe the pure converter to
-    // recover numeric scaling and enum lookup tables.
-    for (const probe of [10, 100, 2, 1000]) {
+    // Typed probes recover the Tuya wire type (raw=0, string=3, bitmap=5)
+    // that numeric probing can never distinguish from a plain value DP.
+    // Producing the right datatype matters even when the inbound payload
+    // is composite: outbound writes must use the official wire encoding.
+    const stringProbe = tryFrom('z2m_probe');
+    const stringTo = tryTo('z2m_probe');
+    // An identity value converter also echoes the string probe; only a
+    // converter that does not answer numeric probes with numbers (or a
+    // text expose) is really a string DP.
+    if ((stringProbe === 'z2m_probe' && typeof stringTo === 'string' &&
+         typeof tryFrom(10) !== 'number') ||
+        (exposeType === 'text' && typeof stringProbe === 'string' && stringProbe.length > 0)) {
+      return { datatype: 'string', scale: 1.0, offset: 0.0, map: null };
+    }
+    // JSON schedule/settings DPs travel as strings but decode to objects.
+    const jsonFrom = tryFrom('{"z2m":1}');
+    const jsonTo = tryTo({z2m: 1});
+    if ((jsonFrom && typeof jsonFrom === 'object' && !Array.isArray(jsonFrom) &&
+         typeof jsonTo === 'string' && jsonTo.includes('z2m')) ||
+        (exposeType === 'text' && typeof jsonTo === 'string')) {
+      return { datatype: 'string', scale: 1.0, offset: 0.0, map: null,
+        unsupported: 'composite_from' };
+    }
+    const rawProbe = typeof Buffer !== 'undefined' ? Buffer.from([1, 2, 3]) : [1, 2, 3];
+    const rawFrom = tryFrom(rawProbe);
+    const rawTo = tryTo([1, 2, 3]);
+    const isByteArray = value => Array.isArray(value) ||
+      (typeof Buffer !== 'undefined' && Buffer.isBuffer(value));
+    if (isByteArray(rawFrom) && (isByteArray(rawTo) || rawTo === undefined) &&
+        !/^\d+$/.test(String(rawFrom))) {
+      // A numeric/enum converter coerces [1,2,3] to NaN/a number/undefined;
+      // only a raw converter hands the byte array back.
+      const numericIdentity = tryFrom(7) === 7 && tryTo(7) === 7;
+      if (!numericIdentity || exposeType === 'list' || exposeType === 'composite') {
+        return { datatype: 'raw', scale: 1.0, offset: 0.0, map: null,
+          unsupported: 'composite_from' };
+      }
+    }
+    // Bitmap/fault DPs expand one integer into named bits. Keep the bitmap
+    // wire type and a label -> bit-value map for outbound reconstruction;
+    // inbound expansion stays composite/unsupported in the audit.
+    const bitmapSamples = [0, 1, 2, 4, 5, 8, 16].map(code => [code, tryFrom(code)]);
+    const bitmapLike = bitmapSamples.some(([, value]) =>
+      Array.isArray(value) ||
+      (value && typeof value === 'object' &&
+        Object.values(value).some(v => typeof v === 'boolean' || Array.isArray(v))));
+    if (bitmapLike && exposeType !== 'climate') {
+      const map = {};
+      for (let bit = 0; bit < 24; bit++) {
+        const value = tryFrom(1 << bit);
+        if (Array.isArray(value)) {
+          for (const label of value) {
+            if (typeof label === 'string' && label) map[label] = 1 << bit;
+          }
+        } else if (value && typeof value === 'object') {
+          for (const [label, flag] of Object.entries(value)) {
+            if (flag === true) map[label] = 1 << bit;
+          }
+        }
+      }
+      if (Object.keys(map).length >= 2 || /bitmap|fault/i.test(fromStr + toStr)) {
+        return { datatype: 'bitmap', scale: 1.0, offset: 0.0,
+          map: Object.keys(map).length > 0 ? map : null,
+          unsupported: 'composite_from' };
+      }
+    }
+
+    // Numeric scaling must be recovered as an affine transform verified
+    // over many probes, never as converted/probe from a single point:
+    // 100-v (cover position) read as scale 9 at probe 10, an offset
+    // mapping (fan speed, color_temp) read as a bogus ratio, and a
+    // divide-by-1000 converter read as scale 0 at probe 10. Clamped
+    // converters (battery 0..100) may plateau outside their range; a
+    // mismatch is only tolerated at that plateau.
+    const numericSamples = [];
+    let stringSamples = 0;
+    for (const probe of [0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 255, 500, 1000, 10000]) {
       const converted = tryFrom(probe);
-      if (typeof converted === 'number' && Number.isFinite(converted) && converted !== probe) {
-        return { datatype: 'value', scale: converted / probe, offset: 0.0, map: null };
+      if (typeof converted === 'number' && Number.isFinite(converted)) {
+        numericSamples.push([probe, converted]);
+      } else if (typeof converted === 'string' && converted.length > 0 && probe <= 32) {
+        stringSamples++;
+      }
+    }
+    const snap = value => {
+      for (const denom of [1, 2, 4, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 10000]) {
+        const snapped = Math.round(value * denom) / denom;
+        if (Math.abs(snapped - value) < 1e-9) return snapped;
+      }
+      return value;
+    };
+    if (numericSamples.length >= 3 && stringSamples === 0) {
+      const ys = numericSamples.map(([, y]) => y);
+      const minY = Math.min(...ys);
+      const maxY = Math.max(...ys);
+      let best = null;
+      for (let i = 0; i < numericSamples.length; i++) {
+        for (let j = i + 1; j < numericSamples.length; j++) {
+          const [x0, y0] = numericSamples[i];
+          const [x1, y1] = numericSamples[j];
+          if (x1 === x0 || y1 === y0) continue;
+          const scale = (y1 - y0) / (x1 - x0);
+          if (!Number.isFinite(scale) || scale === 0) continue;
+          const offset = y0 - scale * x0;
+          let matches = 0;
+          let error = 0;
+          let plateauOnly = true;
+          for (const [x, y] of numericSamples) {
+            const predicted = scale * x + offset;
+            const diff = Math.abs(predicted - y);
+            if (diff <= Math.max(0.51, Math.abs(y) * 0.005)) {
+              matches++;
+              error += diff;
+            } else if (!((predicted > y && y === maxY) || (predicted < y && y === minY))) {
+              plateauOnly = false;
+            }
+          }
+          if (!plateauOnly || matches < 3) continue;
+          const spread = x1 - x0;
+          if (!best || matches > best.matches ||
+              (matches === best.matches && error < best.error) ||
+              (matches === best.matches && error === best.error && spread > best.spread)) {
+            best = {scale, offset, matches, error, spread};
+          }
+        }
+      }
+      if (best && best.matches >= Math.ceil(numericSamples.length * 0.5)) {
+        const scale = snap(best.scale);
+        const offset = Math.abs(best.offset) < 1e-9 ? 0.0 : snap(best.offset);
+        if (Number.isFinite(scale) && scale !== 0) {
+          return { datatype: 'value', scale, offset, map: null };
+        }
+      }
+      // Numeric but not affine (reciprocal kelvin/mired, piecewise,
+      // plateau-only): a guessed scale would corrupt both directions.
+      // Keep the value wire type, flag it, and let the audit say so.
+      if (new Set(ys).size > 1) {
+        return { datatype: 'value', scale: 1.0, offset: 0.0, map: null,
+          unsupported: 'non_affine_numeric_from' };
       }
     }
 
@@ -1841,7 +2246,10 @@ function extractTuyaDatapoints(prep) {
       m = fromStr.match(/v\s*\*\s*([0-9.]+)/) || toStr.match(/v\s*\/\s*([0-9.]+)/);
       if (m && Number(m[1]) > 0) scale = Number(m[1]);
     }
-    return { datatype: 'value', scale, offset: 0.0, map: null };
+    if (!Number.isFinite(scale) || scale === 0) scale = 1.0;
+    return { datatype: 'value', scale, offset: 0.0, map: null,
+      unsupported: numericSamples.length === 0 && stringSamples === 0
+        ? 'unprobeable_from' : undefined };
   };
 
   const legacyThermostatDps = [
@@ -1899,11 +2307,12 @@ function extractTuyaDatapoints(prep) {
       });
       continue;
     }
-    const exposedLabels = (Array.isArray(exposes)
-      ? exposes.find(exp => String(exp.property || '') === String(prop))?.values
-      : []) || [];
-    let { datatype, scale, offset, map } = inferDatatypeFromConverter(
-      item[2], exposedLabels);
+    const propExpose = Array.isArray(exposes)
+      ? exposes.find(exp => String(exp.property || '') === String(prop))
+      : null;
+    const exposedLabels = (propExpose && propExpose.values) || [];
+    let { datatype, scale, offset, map, unsupported: inferUnsupported } =
+      inferDatatypeFromConverter(item[2], exposedLabels, propExpose);
     if (prop === 'system_mode' && prep.meta.tuyaThermostatSystemMode) {
       datatype = 'enum';
       map = {};
@@ -1919,19 +2328,28 @@ function extractTuyaDatapoints(prep) {
       scale = 1.0;
       offset = 0.0;
       map = null;
+      // A clamped 0/1 converter is not affine, but the binary expose
+      // proves the bool wire encoding, so the probe failure is resolved.
+      inferUnsupported = undefined;
+    }
+    if (!Number.isFinite(scale) || scale === 0) {
+      scale = 1.0;
+      offset = 0.0;
+      inferUnsupported = inferUnsupported || 'zero_scale_probe';
     }
     const target = applyStateSuffix(prop);
     const row = {dp: dpId, target, datatype, scale, offset, map, sendCommand: tuyaSendCommand};
     row.endpoint = endpointForTarget(target);
-    if (inboundReason) {
+    const effectiveInboundReason = inboundReason || inferUnsupported || null;
+    if (effectiveInboundReason) {
       row.inboundUnsupported = true;
-      row.inboundReason = inboundReason;
+      row.inboundReason = effectiveInboundReason;
       inboundAudit.push({
         model: String(prep.model || ''),
         vendor: String(prep.vendor || ''),
         dp: dpId,
         property: String(prop),
-        reason: inboundReason,
+        reason: effectiveInboundReason,
         source: String(item[2] && item[2].from || '').slice(0, 200)
       });
     }
@@ -1948,9 +2366,11 @@ function extractTuyaDatapoints(prep) {
     let offset = 0.0;
     let map = null;
 
-    if (datatype === 'enum' && item.lookup && Object.keys(item.lookup).length > 0) {
+    if ((datatype === 'enum' || datatype === 'bitmap') &&
+        item.lookup && Object.keys(item.lookup).length > 0) {
       map = {...item.lookup};
     }
+    let modernUnsupported = null;
 
     if (datatype === 'value' && Array.isArray(item.scale) && item.scale.length >= 4) {
       const [fromLow, fromHigh, toLow, toHigh] = item.scale.map(Number);
@@ -1958,6 +2378,11 @@ function extractTuyaDatapoints(prep) {
           Number.isFinite(toLow) && Number.isFinite(toHigh) && fromHigh !== fromLow) {
         scale = (toHigh - toLow) / (fromHigh - fromLow);
         offset = toLow - scale * fromLow;
+        if (!Number.isFinite(scale) || scale === 0) {
+          scale = 1.0;
+          offset = 0.0;
+          modernUnsupported = 'zero_scale_probe';
+        }
       }
     } else if (datatype === 'value' && item.scale !== undefined && item.scale !== null && item.scale !== '') {
       const divisor = Number(item.scale);
@@ -1984,9 +2409,10 @@ function extractTuyaDatapoints(prep) {
     const target = applyLogicalEndpoint(prop, item.endpoint);
     const row = {dp: dpId, target, datatype, scale, offset, map, sendCommand: tuyaSendCommand};
     row.endpoint = endpointForTarget(target);
-    if (alreadySeenDp || item.composite) {
+    if (alreadySeenDp || item.composite || modernUnsupported) {
       row.inboundUnsupported = true;
-      row.inboundReason = alreadySeenDp ? 'duplicate_dp_row_not_first' : 'composite_property_merge';
+      row.inboundReason = alreadySeenDp ? 'duplicate_dp_row_not_first'
+        : (item.composite ? 'composite_property_merge' : modernUnsupported);
       inboundAudit.push({
         model: String(prep.model || ''),
         vendor: String(prep.vendor || ''),
@@ -2218,9 +2644,13 @@ function deriveLogicalGangMetadata(exposes, endpoints) {
   for (const prop of props) {
     const gangMatch = prop.match(/_l([1-9][0-9]*)$/);
     if (gangMatch) count = Math.max(count, Number(gangMatch[1]));
-    if (propertyMatchesExpose(prop, 'brightness')) hasBrightness = true;
-    if (propertyMatchesExpose(prop, 'color_temp')) hasColorTemp = true;
-    if (colorExposeMatches(prop)) hasColorXY = true;
+  }
+  for (const exp of (Array.isArray(exposes) ? exposes : [])) {
+    const prop = String(exp && exp.property || '').toLowerCase();
+    const name = String(exp && exp.name || '').toLowerCase();
+    if (propertyMatchesExpose(prop, 'brightness', name)) hasBrightness = true;
+    if (propertyMatchesExpose(prop, 'color_temp', name)) hasColorTemp = true;
+    if (colorExposeMatches(prop, name) || colorXYChildMatches(prop, name)) hasColorXY = true;
   }
   // A device may expose both color_hs and color_xy aliases. They are
   // alternate representations of the same color capability; the flag is
@@ -2252,17 +2682,19 @@ function deriveEndpointCapabilities(prep, endpoints, exposes, fromRules, toRules
     const isColorTemp = target === 'color_temp' || target.startsWith('color_temp_') ||
       target.startsWith('color_temp_startup');
     const isColorXY = colorExposeMatches(target) ||
-      /(?:^|_)(?:x|y|hue|saturation)(?:_|$)/.test(target);
+      colorXYChildMatches(target) ||
+      /(?:^|_)(?:hue|saturation)(?:_|$)/.test(target);
     if (cluster === 0x0006 || /^state(?:_l[1-9][0-9]*)?$/.test(target)) mark(endpoint, ENDPOINT_CAP_STATE);
-    if (cluster === 0x0008 || target.startsWith('brightness')) mark(endpoint, ENDPOINT_CAP_BRIGHTNESS);
+    if (cluster === 0x0008 || propertyMatchesExpose(target, 'brightness')) mark(endpoint, ENDPOINT_CAP_BRIGHTNESS);
     // Command opcodes and attribute IDs can have the same numeric value
     // (0x0007 is color temperature, while 0x07 is moveToColor). Classify
     // by the official target first, then by the operation-specific number.
     if (cluster === 0x0300) {
       if (isColorTemp) mark(endpoint, ENDPOINT_CAP_COLOR_TEMP);
       else if (isColorXY) mark(endpoint, ENDPOINT_CAP_COLOR_XY);
-      else if (rule.op === 'WRITE_ATTR' && attribute === 0x0007) mark(endpoint, ENDPOINT_CAP_COLOR_TEMP);
-      else if (rule.op === 'COMMAND' && [0x06, 0x07].includes(command)) mark(endpoint, ENDPOINT_CAP_COLOR_XY);
+      else if ((rule.op === 'WRITE_ATTRIBUTE' || rule.op === 'WRITE_ATTR') &&
+          (attribute === 0x0007 || attribute === 0x4010)) mark(endpoint, ENDPOINT_CAP_COLOR_TEMP);
+      else if (rule.op === 'COMMAND' && [0x06, 0x07, 0x43].includes(command)) mark(endpoint, ENDPOINT_CAP_COLOR_XY);
       else if (rule.op === 'COMMAND' && command === 0x0A) mark(endpoint, ENDPOINT_CAP_COLOR_TEMP);
     }
     if (cluster === 0x0102 || target.startsWith('position') || target.startsWith('tilt')) mark(endpoint, ENDPOINT_CAP_COVER);
@@ -2274,15 +2706,16 @@ function deriveEndpointCapabilities(prep, endpoints, exposes, fromRules, toRules
   for (const dp of tuyaDps) markRule({cluster: 0xEF00, target: dp.target, endpoint: dp.endpoint});
 
   for (const exp of exposes) {
-    const route = routePropertyForExpose(exp, endpoints, prep.meta);
+    const route = exposeRouteWithEndpoint(exp, endpoints, prep.meta);
     const endpoint = route.endpoint || (sortedEndpointIds(endpoints).length === 1 ? sortedEndpointIds(endpoints)[0] : 0);
     if (!endpoint) continue;
     const property = String(route.property || '');
+    const name = String(exp && exp.name || '').toLowerCase();
     if (/^(?:state|switch)(?:_|$)/.test(property)) mark(endpoint, ENDPOINT_CAP_STATE);
-    if (property.startsWith('brightness')) mark(endpoint, ENDPOINT_CAP_BRIGHTNESS);
-    if (property.startsWith('color_temp')) mark(endpoint, ENDPOINT_CAP_COLOR_TEMP);
-    if (colorExposeMatches(property) || property === 'hue' ||
-        property === 'saturation' || property === 'x' || property === 'y') {
+    if (propertyMatchesExpose(property, 'brightness', name)) mark(endpoint, ENDPOINT_CAP_BRIGHTNESS);
+    if (propertyMatchesExpose(property, 'color_temp', name)) mark(endpoint, ENDPOINT_CAP_COLOR_TEMP);
+    if (colorExposeMatches(property, name) || colorXYChildMatches(property, name) ||
+        /^(?:hue|saturation)(?:_|$)/.test(property)) {
       mark(endpoint, ENDPOINT_CAP_COLOR_XY);
     }
     if (/^(?:position|tilt)(?:_|$)/.test(property)) mark(endpoint, ENDPOINT_CAP_COVER);
@@ -2401,22 +2834,63 @@ function generateCommandEventIR(prep, clusterIds, endpoints) {
 }
 
 function generateFromZigbeeIR(prep, clusterIds, endpoints, exposes) {
-function probeSamplesForAttribute(attribute) {
-  const type = Number(attribute && attribute.type);
-  if (type === 0x10) return [0, 1];
-  return [0, 1, 10, 25, 100, 259200, 65535];
+// ZCL datatype byte -> internal datatype name. Sign and width must be
+// preserved exactly: int8/int16 are not uint8/uint16, 0x38 is
+// semi-precision (not single), 0x39 single, 0x3A double. Custom-cluster
+// definitions may carry the type as a name ('UINT16', 'singlePrec', ...)
+// instead of the numeric byte.
+const ZCL_DATATYPE_NAMES = {
+  0x08: 'uint8', 0x09: 'uint16', 0x0A: 'uint24', 0x0B: 'uint32',
+  0x0C: 'uint40', 0x0D: 'uint48', 0x0E: 'uint56', 0x0F: 'uint64',
+  0x10: 'bool',
+  0x18: 'bitmap8', 0x19: 'bitmap16', 0x1A: 'bitmap24', 0x1B: 'bitmap32',
+  0x1C: 'bitmap40', 0x1D: 'bitmap48', 0x1E: 'bitmap56', 0x1F: 'bitmap64',
+  0x20: 'uint8', 0x21: 'uint16', 0x22: 'uint24', 0x23: 'uint32',
+  0x24: 'uint40', 0x25: 'uint48', 0x26: 'uint56', 0x27: 'uint64',
+  0x28: 'int8', 0x29: 'int16', 0x2A: 'int24', 0x2B: 'int32',
+  0x2C: 'int40', 0x2D: 'int48', 0x2E: 'int56', 0x2F: 'int64',
+  0x30: 'enum8', 0x31: 'enum16',
+  0x38: 'semi_prec', 0x39: 'single_prec', 0x3A: 'double_prec',
+  0x41: 'octet_str', 0x42: 'char_str', 0x43: 'octet_str', 0x44: 'char_str',
+};
+function attributeDataType(attribute) {
+  const raw = attribute && attribute.type;
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase().replace(/_/g, '');
+    const aliases = {
+      boolean: 'bool', bool: 'bool',
+      semiprec: 'semi_prec', semiprecision: 'semi_prec', halfprec: 'semi_prec',
+      singleprec: 'single_prec', singleprecision: 'single_prec',
+      doubleprec: 'double_prec', doubleprecision: 'double_prec',
+      octetstr: 'octet_str', charstr: 'char_str',
+      longoctetstr: 'octet_str', longcharstr: 'char_str',
+    };
+    if (aliases[normalized]) return aliases[normalized];
+    const named = Object.values(ZCL_DATATYPE_NAMES)
+      .find(name => name.replace(/_/g, '') === normalized);
+    if (named) return named;
+    const numeric = Number(raw);
+    if (Number.isFinite(numeric) && ZCL_DATATYPE_NAMES[numeric]) {
+      return ZCL_DATATYPE_NAMES[numeric];
+    }
+    return null;
+  }
+  return ZCL_DATATYPE_NAMES[Number(raw)] || null;
 }
 
-function attributeDataType(attribute) {
-  switch (Number(attribute && attribute.type)) {
-    case 0x10: return 'bool';
-    case 0x18: case 0x20: case 0x28: case 0x30: return 'uint8';
-    case 0x19: case 0x21: case 0x29: case 0x31: return 'uint16';
-    case 0x22: return 'uint24';
-    case 0x23: return 'uint32';
-    case 0x38: return 'single_prec';
-    default: return 'uint16';
+function probeSamplesForAttribute(attribute) {
+  const datatype = attributeDataType(attribute);
+  if (datatype === 'bool') return [0, 1];
+  if (datatype === 'semi_prec' || datatype === 'single_prec' ||
+      datatype === 'double_prec') return [0, 0.5, 1, 10, 100];
+  if (datatype && datatype.startsWith('int')) return [0, 1, -1, 10, -10, 100, -100];
+  if (datatype === 'uint8' || datatype === 'enum8' || datatype === 'bitmap8') {
+    return [0, 1, 10, 25, 100, 255];
   }
+  if (datatype === 'uint16' || datatype === 'enum16' || datatype === 'bitmap16') {
+    return [0, 1, 10, 25, 100, 1000, 65535];
+  }
+  return [0, 1, 10, 25, 100, 259200, 65535];
 }
 
 function linearTransformMatches(values, transform) {
@@ -2506,7 +2980,9 @@ function probeCustomClusterConverter(fz, clusterDefinition, clusterId, definitio
         // Only accept an exact affine mapping. A piecewise vendor formula
         // (IKEA fanMode/fanSpeed) must not be flattened into a wrong line.
         if (!linearTransformMatches(values, transform)) continue;
-        derived.push({target: field, scale: transform.scale, offset: transform.offset, datatype: attributeDataType(attribute)});
+        const datatype = attributeDataType(attribute);
+        if (!datatype) continue;
+        derived.push({target: field, scale: transform.scale, offset: transform.offset, datatype});
       } else if (booleanOutput) {
         // Only identity booleans are safe without a dedicated transform
         // profile. Inverted booleans stay unsupported instead of inverted.
@@ -2829,11 +3305,52 @@ function probeCustomClusterConverter(fz, clusterDefinition, clusterId, definitio
           // attribute state rules. Command-only and action-only
           // definitions intentionally leave this block empty.
         } else if (clId === 0x0008) { // LevelControl
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0008), attr: hex16(0x0000), datatype: 'uint8', scale: 1.0, offset: 0.0, target: 'brightness' });
+          // Only synthesize a brightness report when the definition
+          // actually exposes brightness, and keep each named endpoint's
+          // rule on its physical endpoint (brightness_rgb@10, ...).
+          for (const route of lightExposeRoutes(exposes, endpoints, prep.meta,
+              exp => propertyMatchesExpose(
+                String(exp && exp.property || ''), 'brightness',
+                String(exp && exp.name || '')))) {
+            addRule({
+              op: 'READ_ATTRIBUTE', cluster: hex16(0x0008), attr: hex16(0x0000),
+              datatype: 'uint8', endpoint: route.endpoint,
+              scale: 1.0, offset: 0.0, target: route.property,
+            });
+          }
         } else if (clId === 0x0300) { // ColorControl
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0300), attr: hex16(0x0007), datatype: 'uint16', scale: 1.0, offset: 0.0, target: 'color_temp' });
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0300), attr: hex16(0x0003), datatype: 'uint16', scale: 1.0, offset: 0.0, target: 'color_x' });
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0300), attr: hex16(0x0004), datatype: 'uint16', scale: 1.0, offset: 0.0, target: 'color_y' });
+          // Color temperature and XY are independent capabilities: a
+          // CCT-only endpoint must not gain color_x/color_y reports and
+          // an XY/HS-only endpoint must not gain a color_temp report.
+          for (const route of lightExposeRoutes(exposes, endpoints, prep.meta,
+              exp => propertyMatchesExpose(
+                String(exp && exp.property || ''), 'color_temp',
+                String(exp && exp.name || '')))) {
+            addRule({
+              op: 'READ_ATTRIBUTE', cluster: hex16(0x0300), attr: hex16(0x0007),
+              datatype: 'uint16', endpoint: route.endpoint,
+              scale: 1.0, offset: 0.0, target: route.property,
+            });
+          }
+          for (const route of lightExposeRoutes(exposes, endpoints, prep.meta,
+              exp => String(exp && exp.name || '') === 'color_xy' ||
+                colorXYChildMatches(
+                  String(exp && exp.property || ''),
+                  String(exp && exp.name || '')))) {
+            const suffix = endpointSuffixForLightProperty(route.property);
+            addRule({
+              op: 'READ_ATTRIBUTE', cluster: hex16(0x0300), attr: hex16(0x0003),
+              datatype: 'uint16', endpoint: route.endpoint,
+              scale: 1.0, offset: 0.0,
+              target: suffix ? `color_x_${suffix}` : 'color_x',
+            });
+            addRule({
+              op: 'READ_ATTRIBUTE', cluster: hex16(0x0300), attr: hex16(0x0004),
+              datatype: 'uint16', endpoint: route.endpoint,
+              scale: 1.0, offset: 0.0,
+              target: suffix ? `color_y_${suffix}` : 'color_y',
+            });
+          }
         } else if (clId === 0x0402) { // Temperature
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0402), attr: hex16(0x0000), datatype: 'int16', scale: 0.01, offset: 0.0, target: 'temperature' });
         } else if (clId === 0x0405) { // Humidity
@@ -2892,6 +3409,7 @@ function probeCustomClusterConverter(fz, clusterDefinition, clusterId, definitio
             addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0101), attr: hex16(0x0000), datatype: 'uint8', scale: 1.0, offset: 0.0, target: 'lock_state' });
           }
         } else if (clId === 0x0102) { // Window Covering
+          const coverInverted = prep.meta && prep.meta.coverInverted === true;
           addRule({
             op: 'READ_ATTRIBUTE',
             cluster: hex16(0x0102),
@@ -2900,12 +3418,47 @@ function probeCustomClusterConverter(fz, clusterDefinition, clusterId, definitio
             scale: 1.0,
             offset: 0.0,
             target: 'position',
-            coverInverted: prep.meta && prep.meta.coverInverted === true,
+            coverInverted,
           });
+          // currentPositionTiltPercentage is a separate attribute; only
+          // materialize it when the definition actually exposes tilt and
+          // no Tuya DP already owns that target.
+          const hasTiltExpose = exposes.some(exp =>
+            /^(?:tilt)(?:_|$)/.test(String(exp && exp.property || '')));
+          if (hasTiltExpose && !tuyaAllTargets.has('tilt')) {
+            addRule({
+              op: 'READ_ATTRIBUTE',
+              cluster: hex16(0x0102),
+              attr: hex16(0x0009),
+              datatype: 'uint8',
+              scale: 1.0,
+              offset: 0.0,
+              target: 'tilt',
+              coverInverted,
+            });
+          }
         } else if (clId === 0x0201) { // Thermostat
+          const hasExpose = name => exposes.some(exp =>
+            String(exp && exp.property || '') === name ||
+            String(exp && exp.property || '').startsWith(`${name}_`));
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0201), attr: hex16(0x0000), datatype: 'int16', scale: 0.01, offset: 0.0, target: 'local_temperature' });
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0201), attr: hex16(0x0012), datatype: 'int16', scale: 0.01, offset: 0.0, target: 'occupied_heating_setpoint' });
+          if (hasExpose('occupied_cooling_setpoint') && !tuyaAllTargets.has('occupied_cooling_setpoint')) {
+            addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0201), attr: hex16(0x0011), datatype: 'int16', scale: 0.01, offset: 0.0, target: 'occupied_cooling_setpoint' });
+          }
+          if (hasExpose('unoccupied_heating_setpoint') && !tuyaAllTargets.has('unoccupied_heating_setpoint')) {
+            addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0201), attr: hex16(0x0014), datatype: 'int16', scale: 0.01, offset: 0.0, target: 'unoccupied_heating_setpoint' });
+          }
+          if (hasExpose('unoccupied_cooling_setpoint') && !tuyaAllTargets.has('unoccupied_cooling_setpoint')) {
+            addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0201), attr: hex16(0x0013), datatype: 'int16', scale: 0.01, offset: 0.0, target: 'unoccupied_cooling_setpoint' });
+          }
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0201), attr: hex16(0x001C), datatype: 'enum8', scale: 1.0, offset: 0.0, target: 'system_mode' });
+        } else if (clId === 0x0202) { // Fan Control
+          const hasFanMode = exposes.some(exp =>
+            /^(?:fan_mode)(?:_|$)/.test(String(exp && exp.property || '')));
+          if (hasFanMode && !tuyaAllTargets.has('fan_mode')) {
+            addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0202), attr: hex16(0x0000), datatype: 'enum8', scale: 1.0, offset: 0.0, target: 'fan_mode' });
+          }
         }
 
         // Vendor-defined clusters. The official converter is the source
@@ -2974,6 +3527,50 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
       .map(dp => String(dp.target || ''))
       .filter(target => /^state_l[1-9][0-9]*$/.test(target) || target === 'state')
   );
+  // Every Tuya DP target is already represented in tuyaDatapoints with its
+  // wire type; a second ZCL rule for the same property would shadow it.
+  const tuyaAllTargets = new Set(
+    extractTuyaDatapoints(prep).map(dp => String(dp.target || '')).filter(Boolean)
+  );
+  const exposeByProperty = new Map();
+  for (const exp of exposes) {
+    const prop = String(exp && exp.property || '');
+    if (prop && !exposeByProperty.has(prop)) exposeByProperty.set(prop, exp);
+  }
+  const exposeValues = prop => {
+    const exp = exposeByProperty.get(String(prop || ''));
+    return exp && Array.isArray(exp.values) ? exp.values.map(String) : [];
+  };
+  const hasExposeFamily = base => exposes.some(exp => {
+    const prop = String(exp && exp.property || '');
+    return prop === base || prop.startsWith(`${base}_`);
+  });
+  // Outbound keys with no declarative rule must be audited, never silently
+  // dropped: the audit is the only signal that a writable expose has no
+  // wire path. Keys owned by a Tuya DP or the private-DP VM are already
+  // represented and stay out of the audit.
+  const auditedOutboundKeys = new Set();
+  const auditUnsupportedOutbound = (key, officialKey) => {
+    const name = String(key || '');
+    if (!name || tuyaAllTargets.has(name) || auditedOutboundKeys.has(name)) return;
+    // A get-only key (access without the SET bit) is not a dropped write.
+    const exp = exposeByProperty.get(name);
+    if (exp && typeof exp.access === 'number' && (exp.access & 2) === 0) return;
+    auditedOutboundKeys.add(name);
+    converterCoverageAudit.push({
+      model: String(prep.model || ''),
+      vendor: String(prep.vendor || ''),
+      category: '',
+      reason: `unmodeled_to:${name}`,
+      source: String(officialKey || name),
+    });
+  };
+  const coverInverted = prep.meta && prep.meta.coverInverted === true;
+  const coverStateValues = exposeValues('state');
+  const isCoverStateExpose = coverStateValues.some(value =>
+    ['OPEN', 'CLOSE', 'STOP'].includes(String(value).toUpperCase()));
+  const isArmedStateExpose = coverStateValues.some(value =>
+    String(value).startsWith('system_is_'));
 
   function addRule(rule) {
     const key = `${rule.cluster}:${rule.target}:${rule.endpoint || 0}:${rule.op}:${rule.cmd || rule.attr || 0}`;
@@ -2990,11 +3587,11 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
       const raw = String(exp && exp.property || '');
       const matches = stateOnly
         ? /^(?:state|switch)(?:_|$)/i.test(raw)
-        : propertyMatchesExpose(raw, base, endpoints);
+        : propertyMatchesExpose(raw, base, String(exp && exp.name || ''));
       if (!matches) continue;
       const route = stateOnly
         ? canonicalStateExpose(exp, endpoints)
-        : routePropertyForExpose(exp, endpoints, prep.meta);
+        : exposeRouteWithEndpoint(exp, endpoints, prep.meta);
       if (!route.property) continue;
       if (stateOnly && route.endpoint === 0 && stateItems.some(other =>
           other !== exp && canonicalStateExpose(other, endpoints).endpoint > 0)) continue;
@@ -3037,17 +3634,18 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
 
     for (const exp of exposes) {
       const raw = String(exp && exp.property || '');
-      const route = routePropertyForExpose(exp, endpoints, meta);
+      const expName = String(exp && exp.name || '');
+      const route = exposeRouteWithEndpoint(exp, endpoints, meta);
       if (!route.endpoint) continue;
-      if (propertyMatchesExpose(raw, 'brightness', endpoints)) {
+      if (propertyMatchesExpose(raw, 'brightness', expName)) {
         const official = officialRules.find(rule => rule.cluster === hex16(0x0008) && rule.target === route.property && rule.endpoint === route.endpoint);
         if (official) addAlias('brightness', official);
       }
-      if (propertyMatchesExpose(raw, 'color_temp', endpoints)) {
+      if (propertyMatchesExpose(raw, 'color_temp', expName)) {
         const official = officialRules.find(rule => rule.cluster === hex16(0x0300) && rule.target === route.property && rule.endpoint === route.endpoint);
         if (official) addAlias('color_temp', official);
       }
-      if (colorExposeMatches(raw)) {
+      if (colorExposeMatches(raw, expName)) {
         const official = officialRules.find(rule => rule.cluster === hex16(0x0300) &&
           (rule.target === route.property || rule.target === 'color_xy') &&
           rule.endpoint === route.endpoint);
@@ -3086,6 +3684,22 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
     for (const alias of aliases.values()) rules.push(alias);
   }
 
+  // The expose that already names this capability on this endpoint
+  // (brightness_rgb@rgb, color_white@white, color_temp_startup_rgb@rgb)
+  // is the authoritative public property; synthesizing key+endpoint
+  // would lose it whenever meta.multiEndpoint is off.
+  function matchingExposeRoute(key, endpoint) {
+    if (!endpoint || stateExposedRouteForKey(key)) return null;
+    for (const exp of exposes) {
+      if (!propertyMatchesExpose(
+          String(exp && exp.property || ''), key,
+          String(exp && exp.name || ''))) continue;
+      const route = exposeRouteWithEndpoint(exp, endpoints, prep.meta);
+      if (route.endpoint === endpoint) return route;
+    }
+    return null;
+  }
+
   function routeForRule(key, tz) {
     const explicitEndpoints = Array.isArray(tz.endpoints) ? tz.endpoints : [];
     const enforce = prep.meta && prep.meta.multiEndpointEnforce && typeof prep.meta.multiEndpointEnforce === 'object'
@@ -3096,14 +3710,19 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
       const routes = [];
       for (const endpointName of explicitEndpoints) {
         const endpoint = resolveEndpoint(endpointName, endpoints);
-        const property = stateExposedRouteForKey(key)
-          ? canonicalStateExpose(stateItems.find(exp => String(exp.property) === key) || {property: key, endpoint: endpointName}, endpoints).property
-          : endpointProperty(key, String(endpointName), prep.meta);
+        const matching = matchingExposeRoute(key, endpoint);
+        const property = matching
+          ? matching.property
+          : stateExposedRouteForKey(key)
+            ? canonicalStateExpose(stateItems.find(exp => String(exp.property) === key) || {property: key, endpoint: endpointName}, endpoints).property
+            : endpointProperty(key, String(endpointName), prep.meta);
         routes.push({ property, endpoint: endpoint || 0 });
       }
       return routes;
     }
     if (enforceEndpoint > 0) {
+      const matching = matchingExposeRoute(key, enforceEndpoint);
+      if (matching) return [matching];
       return [{ property: endpointProperty(key, endpointNameForId(endpoints, enforceEndpoint), prep.meta), endpoint: enforceEndpoint }];
     }
     const exposedRoutes = stateExposedRouteForKey(key)
@@ -3118,13 +3737,27 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
     return stateItems.length > 0;
   };
 
+  // XY vs HS is decided by the exposed capability when meta does not
+  // declare supportsHueAndSaturation (modernExtend.light HS-only devices
+  // expose color_hs/hue/saturation without any color_xy/x/y).
+  const hasColorXYExpose = exposes.some(exp =>
+    String(exp && exp.name || '') === 'color_xy' ||
+    colorXYChildMatches(
+      String(exp && exp.property || ''), String(exp && exp.name || '')));
+  const hasColorHSExpose = exposes.some(exp =>
+    String(exp && exp.name || '') === 'color_hs' ||
+    /^(?:hue|saturation)(?:_|$)/.test(String(exp && exp.property || '')));
+
   const officialToZigbee = Array.isArray(prep.toZigbee) ? prep.toZigbee : [];
   for (const tz of officialToZigbee) {
     const keys = Array.isArray(tz && tz.key) ? tz.key : [];
     if (keys.length === 0) continue;
 
     const officialKey = officialToZigbeeKey(tz);
-    const zclLightConverter = isOfficialZclLightConverter(tz);
+    // modernExtend.light() closures are standard ZCL light converters
+    // even though they are not shared tz.light_* objects.
+    const zclLightConverter = isOfficialZclLightConverter(tz) ||
+      isModernLightConverter(tz);
     // A modern Tuya DP converter never owns a standard ZCL command.
     // Its complete wire semantics are serialized in tuyaDatapoints.
     // This is metadata-based and applies to every vendor/model.
@@ -3153,11 +3786,30 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
       }
       // light_color_colortemp delegates color to light_color and temperature
       // to light_colortemp. Preserve that delegation instead of flattening it.
+      // A via-color converter (official, IKEA viaColor clone, or a wrapper
+      // delegating to it by name) sends color_temp as moveToColor (0x07),
+      // not moveToColorTemp (0x0A); keep that distinction for clones whose
+      // official identity was lost.
+      const viaColorConverter =
+        modernLightArgFlag(tz, args =>
+          args.colorTemp && typeof args.colorTemp === 'object' &&
+          args.colorTemp.viaColor === true) ||
+        String(tz.convertSet || '')
+          .includes('light_color_and_colortemp_via_color.convertSet');
       const colorConverterKey = officialKey === 'light_color_colortemp'
         ? (String(key) === 'color' ? 'light_color' : 'light_colortemp')
-        : officialKey;
-      const hueAndSaturation = usesHueAndSaturation(prep.meta);
-      const enhancedHue = usesEnhancedHue(prep.meta);
+        : officialKey ||
+          (viaColorConverter
+            ? 'light_color_and_colortemp_via_color'
+            : (zclLightConverter ? 'light_color' : ''));
+      const hueAndSaturation = usesHueAndSaturation(prep.meta) ||
+        (hasColorHSExpose && !hasColorXYExpose);
+      const enhancedHue = usesEnhancedHue(prep.meta) ||
+        modernLightArgFlag(tz, args =>
+          args.enhancedHue === true ||
+          args.supportsEnhancedHue === true ||
+          (args.colorHS && typeof args.colorHS === 'object' &&
+            args.colorHS.enhanced === true));
       // A definition may carry both light_color_colortemp and the two
       // delegated converters. They own the same public keys, but only
       // converter may own each key: color -> light_color, color_temp ->
@@ -3169,26 +3821,62 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
 
         // Private DP lights have no standard ZCL control path.
         if (isPrivateDpLight) continue;
-        if (!zclLightConverter && ['brightness', 'brightness_percent', 'color_temp',
-            'color_temp_percent', 'color', 'color_xy', 'color_hs'].includes(String(key))) {
+        if (!zclLightConverter && !standardZclLightKey(tz, String(key)) &&
+            ['brightness', 'brightness_percent', 'color_temp',
+            'color_temp_percent', 'color_temp_startup',
+            'color', 'color_xy', 'color_hs'].includes(String(key))) {
+          auditUnsupportedOutbound(key, officialKey);
           continue;
         }
 
         if (key === 'state' || key === 'switch') {
+          // A cover's state is OPEN/CLOSE/STOP on closuresWindowCovering,
+          // not a genOnOff relay. via_onoff/via_brightness covers keep the
+          // on/off path their official converter actually uses.
+          const coverConverter = /^cover_(?:position|state)/.test(String(officialKey || '')) &&
+            !String(officialKey || '').includes('via_');
+          const isCoverState = !isDoorLock && target !== 'switch' &&
+            (coverConverter || (clusterIds.has(0x0102) &&
+              (isCoverStateExpose || hasExposeFamily('position'))));
           if (isDoorLock) {
             addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0101), cmd: hex16(0x00), cmd_on: hex16(0x00), cmd_off: hex16(0x01), scale: 1.0 });
-          } else if (!tuyaStateTargets.has(target)) {
+          } else if (tuyaStateTargets.has(target) || tuyaAllTargets.has(target)) {
+            // Represented by the Tuya DP table.
+          } else if (isCoverState) {
+            // cmd is the neutral/STOP command; cmd_on/cmd_off carry
+            // upOpen/downClose for OPEN/CLOSE values.
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0102),
+              cmd: hex16(0x02), cmd_on: hex16(0x00), cmd_off: hex16(0x01),
+              scale: 1.0, coverInverted });
+          } else if (isArmedStateExpose && target === 'state') {
+            // ssIasAce arm: cmd_on payload is arm-all-zones, cmd_off disarm.
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0501),
+              cmd: hex16(0x00), cmd_on: hex16(0x03), cmd_off: hex16(0x00), scale: 1.0 });
+          } else {
             addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0006), cmd: hex16(0x02), cmd_on: hex16(0x01), cmd_off: hex16(0x00), scale: 1.0 });
           }
         } else if (key === 'brightness' || key === 'brightness_percent') {
           addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0008), cmd: hex16(0x04), scale: 1.0 });
+        } else if (key === 'color_temp_startup' ||
+            ((key === 'color_temp' || key === 'color_temp_percent') &&
+             /^color_temp_startup(?:_|$)/.test(target))) {
+          // colorTempStartup (0x4010) is a written attribute, not the
+          // moveToColorTemp command (0x0A) used for live color_temp.
+          addRule({
+            op: 'WRITE_ATTRIBUTE', target, endpoint,
+            cluster: hex16(0x0300), attr: hex16(0x4010),
+            datatype: 'uint16', scale: 1.0,
+          });
         } else if (key === 'color_temp' || key === 'color_temp_percent') {
           const colorTempCmd = colorConverterKey === 'light_color_and_colortemp_via_color' ? 0x07 : 0x0A;
           addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0300), cmd: hex16(colorTempCmd), scale: 1.0 });
         } else if (key === 'color' || key === 'color_xy' || key === 'color_hs') {
           const colorTarget = target === key ? 'color_xy' : target;
-          const colorCmd = colorConverterKey === 'light_color' && hueAndSaturation
-            ? (enhancedHue ? 0x04 : 0x06)
+          // enhancedMoveToHueAndSaturation is 0x43; 0x04 is
+          // moveSaturation. Plain moveToHueAndSaturation is 0x06 and
+          // moveToColor (XY) is 0x07.
+          const colorCmd = hueAndSaturation
+            ? (enhancedHue ? 0x43 : 0x06)
             : 0x07;
           if (endpoint > 0) {
             addRule({ op: 'COMMAND', target: colorTarget, endpoint, cluster: hex16(0x0300), cmd: hex16(colorCmd), scale: 1.0 });
@@ -3209,11 +3897,142 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
             }
           }
         } else if (key === 'position' || key === 'cover') {
-          addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0102), cmd: hex16(0x05), scale: 1.0, coverInverted: prep.meta && prep.meta.coverInverted === true });
+          if (tuyaAllTargets.has(target) || tuyaAllTargets.has('position')) {
+            // Represented by the Tuya DP table.
+          } else if (String(officialKey || '').includes('via_brightness')) {
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0008), cmd: hex16(0x04), scale: 2.54 });
+          } else if (String(officialKey || '').includes('analog_output')) {
+            auditUnsupportedOutbound(key, officialKey);
+          } else {
+            // goToLiftPercentage is 0x04; 0x05 is goToTiltValue.
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0102), cmd: hex16(0x04), scale: 1.0, coverInverted });
+          }
+        } else if (key === 'tilt') {
+          if (tuyaAllTargets.has(target) || tuyaAllTargets.has('tilt')) {
+            // Represented by the Tuya DP table.
+          } else if (clusterIds.has(0x0102) || /^cover_/.test(String(officialKey || ''))) {
+            // goToTiltPercentage.
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0102), cmd: hex16(0x06), scale: 1.0, coverInverted });
+          } else {
+            auditUnsupportedOutbound(key, officialKey);
+          }
         } else if (key === 'occupied_heating_setpoint' || key === 'current_heating_setpoint') {
-          addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x0012), datatype: 'int16', scale: 100.0 });
+          if (!tuyaAllTargets.has(target)) {
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x0012), datatype: 'int16', scale: 100.0 });
+          }
+        } else if (key === 'occupied_cooling_setpoint') {
+          if (!tuyaAllTargets.has(target)) {
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x0011), datatype: 'int16', scale: 100.0 });
+          }
+        } else if (key === 'unoccupied_heating_setpoint') {
+          if (!tuyaAllTargets.has(target)) {
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x0014), datatype: 'int16', scale: 100.0 });
+          }
+        } else if (key === 'unoccupied_cooling_setpoint') {
+          if (!tuyaAllTargets.has(target)) {
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x0013), datatype: 'int16', scale: 100.0 });
+          }
+        } else if (key === 'local_temperature_calibration' || key === 'temperature_calibration') {
+          if (tuyaAllTargets.has(target)) {
+            // Represented by the Tuya DP table.
+          } else if (clusterIds.has(0x0201) || /^thermostat_/.test(String(officialKey || ''))) {
+            // localTemperatureCalibration is int8 in 0.1 C units.
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x0010), datatype: 'int8', scale: 10.0 });
+          } else {
+            auditUnsupportedOutbound(key, officialKey);
+          }
+        } else if (key === 'temperature_setpoint_hold') {
+          if (!tuyaAllTargets.has(target)) {
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x0023), datatype: 'enum8', scale: 1.0 });
+          }
+        } else if (key === 'temperature_setpoint_hold_duration') {
+          if (!tuyaAllTargets.has(target)) {
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x0024), datatype: 'uint16', scale: 1.0 });
+          }
         } else if (key === 'system_mode') {
-          addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x001C), datatype: 'enum8', scale: 1.0 });
+          if (!tuyaAllTargets.has(target)) {
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x001C), datatype: 'enum8', scale: 1.0 });
+          }
+        } else if (key === 'fan_mode') {
+          if (tuyaAllTargets.has(target)) {
+            // Represented by the Tuya DP table.
+          } else if (clusterIds.has(0x0202) || officialKey === 'fan_mode') {
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0202), attr: hex16(0x0000), datatype: 'enum8', scale: 1.0 });
+          } else {
+            // Vendor fan modes (manu cluster / custom converter) have no
+            // standard fanMode attribute to write.
+            auditUnsupportedOutbound(key, officialKey);
+          }
+        } else if (key === 'warning' || key === 'squawk' || key === 'strobe') {
+          if (tuyaAllTargets.has(target)) {
+            // Represented by the Tuya DP table.
+          } else if (clusterIds.has(0x0502) || /^ias_(?:warning|squawk)$/.test(String(officialKey || '')) ||
+                     hasExposeFamily('warning')) {
+            // ssIasWd startWarning (0x00) / squawk (0x01). The composite
+            // payload (mode/strobe/duration) is assembled by the runtime
+            // from the warning expose values.
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0502),
+              cmd: hex16(key === 'squawk' ? 0x01 : 0x00),
+              cmd_on: hex16(key === 'squawk' ? 0x01 : 0x00), cmd_off: hex16(0x00), scale: 1.0 });
+          } else {
+            auditUnsupportedOutbound(key, officialKey);
+          }
+        } else if (key === 'pin_code' || key === 'user_enabled' || key === 'user_type') {
+          if (isDoorLock) {
+            // closuresDoorLock setPinCode / setUserStatus / setUserType.
+            // The user selector is a composite field of the same payload.
+            const cmd = key === 'pin_code' ? 0x04 : (key === 'user_enabled' ? 0x08 : 0x13);
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0101),
+              cmd: hex16(cmd), cmd_on: hex16(cmd), cmd_off: hex16(cmd), scale: 1.0 });
+          } else {
+            auditUnsupportedOutbound(key, officialKey);
+          }
+        } else if (key === 'auto_relock_time' && isDoorLock) {
+          addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0101), attr: hex16(0x0023), datatype: 'uint32', scale: 1.0 });
+        } else if (key === 'sound_volume' && isDoorLock) {
+          addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0101), attr: hex16(0x0024), datatype: 'uint8', scale: 1.0 });
+        } else if ((key === 'operating_mode' || key === 'operation_mode') && isDoorLock) {
+          addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0101), attr: hex16(0x0025), datatype: 'enum8', scale: 1.0 });
+        } else if (key === 'identify') {
+          if (tuyaAllTargets.has(target)) {
+            // Represented by the Tuya DP table.
+          } else if (officialKey === 'identify' || clusterIds.has(0x0003) ||
+                     exposeValues('identify').includes('identify')) {
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0003), cmd: hex16(0x00), cmd_on: hex16(0x00), cmd_off: hex16(0x00), scale: 1.0 });
+          } else {
+            auditUnsupportedOutbound(key, officialKey);
+          }
+        } else if (key === 'effect') {
+          const standardEffects = ['blink', 'breathe', 'okay', 'channel_change', 'finish_effect', 'stop_effect'];
+          const values = exposeValues('effect');
+          if (tuyaAllTargets.has(target)) {
+            // Represented by the Tuya DP table.
+          } else if (officialKey === 'effect' ||
+                     (values.length > 0 && values.every(value => standardEffects.includes(value)))) {
+            // genIdentify triggerEffect.
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0003), cmd: hex16(0x40), cmd_on: hex16(0x40), cmd_off: hex16(0x40), scale: 1.0 });
+          } else {
+            // Hue/vendor effects live on manufacturer clusters.
+            auditUnsupportedOutbound(key, officialKey);
+          }
+        } else if (key === 'power_on_behavior' || key === 'start_up_on_off') {
+          const values = exposeValues('power_on_behavior');
+          const standardValues = ['off', 'on', 'toggle', 'previous'];
+          if (tuyaAllTargets.has(target) || tuyaAllTargets.has('power_on_behavior')) {
+            // Represented by the Tuya DP table.
+          } else if (officialKey === 'power_on_behavior' || officialKey === 'start_up_on_off' ||
+                     (values.length > 0 && values.every(value => standardValues.includes(value)) &&
+                      !clusterIds.has(0xFCC0))) {
+            // genOnOff startUpOnOff (off=0, on=1, toggle=2, previous=255).
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0006), attr: hex16(0x4003), datatype: 'enum8', scale: 1.0 });
+          } else {
+            auditUnsupportedOutbound(key, officialKey);
+          }
+        } else {
+          // preset (no ZCL attribute; converters remap setpoints/mode),
+          // user (lock composite selector), child_lock and every other
+          // vendor key: audited instead of silently dropped.
+          auditUnsupportedOutbound(key, officialKey);
         }
       }
     }
@@ -3355,6 +4174,29 @@ function buildPrivateDpLightVm(entries) {
 const records = [];
 const modelIndex = {};
 const fingerprintIndex = {};
+// Index candidates are scored, not last-wins: a later definition that
+// merely shares a model/fingerprint key must not shadow the official
+// first candidate or a more complete definition. Scores compare
+// lexicographically, lower is better; definition order is only the
+// final tie-break, so the earliest equivalent candidate wins.
+const modelIndexCandidates = new Map();
+const fingerprintIndexCandidates = new Map();
+function offerIndexCandidate(map, key, filename, score) {
+  const existing = map.get(key);
+  if (!existing) {
+    map.set(key, {filename, score});
+    return;
+  }
+  for (let i = 0; i < Math.max(score.length, existing.score.length); i++) {
+    const next = score[i] ?? 0;
+    const current = existing.score[i] ?? 0;
+    if (next < current) {
+      map.set(key, {filename, score});
+      return;
+    }
+    if (next > current) return;
+  }
+}
 
 const debugModels = new Set((process.env.Z2M_DEBUG_MODELS || '')
   .split(',').map(value => value.trim()).filter(Boolean));
@@ -3568,7 +4410,8 @@ for (let i = 0; i < defs.length; i++) {
         endpoint: Number(r.endpoint) & 0xFF
       }))
     : fromZigbeeIR
-        .filter(f => f.op === 'READ_ATTRIBUTE' && f.attr && f.attr !== '0xFFFF')
+        .filter(f => f.op === 'READ_ATTRIBUTE' && f.attr && f.attr !== '0xFFFF' &&
+          !['value', 'raw', 'string', 'bitmap'].includes(String(f.datatype || '').toLowerCase()))
         .map(f => ({
           cluster: f.cluster,
           attr: f.attr,
@@ -3689,19 +4532,58 @@ for (let i = 0; i < defs.length; i++) {
 
   records.push(record);
 
-  // Update indexes
+  // Update indexes with the best candidate per key. Model keys follow
+  // the official MODELS_INDEX rank first (ZHC's own candidate order),
+  // then model-fallback eligibility, exact-key declaration, support
+  // completeness, and rule/expose richness. Fingerprint keys prefer
+  // the most specific constraint set and higher official priority.
+  const completeness = fromZigbeeIR.length + toZigbeeIR.length +
+    tuyaDatapoints.length + exposes.length;
+  const limitedPenalty = (missingSemantics ? 1 : 0) + coverageMissing.length;
   for (const m of models) {
-    modelIndex[m] = filename;
+    const rank = modelPriority[m] !== undefined ? modelPriority[m] : NO_MODEL_RANK;
+    offerIndexCandidate(modelIndexCandidates, m, filename, [
+      rank,
+      fallbackModels.includes(m) ? 0 : 1,
+      exactModels.includes(m) ? 0 : 1,
+      limitedPenalty,
+      -completeness,
+      i,
+    ]);
   }
   const seenFingerprintKeys = new Set();
   for (const fp of fingerprints) {
     const key = `${fp.manufacturerName}|${fp.modelID}`;
     if (seenFingerprintKeys.has(key)) continue;
     seenFingerprintKeys.add(key);
-    fingerprintIndex[key] = filename;
+    const specificity =
+      (fp.manufacturerName ? 1 : 0) + (fp.modelID ? 1 : 0) +
+      (fp.manufacturerCode !== null && fp.manufacturerCode !== undefined ? 1 : 0) +
+      (fp.ieeeAddr ? 1 : 0) +
+      (Array.isArray(fp.endpoints) && fp.endpoints.length > 0 ? 1 : 0) +
+      (fp.dateCode ? 1 : 0) + (fp.softwareBuildID ? 1 : 0) +
+      (fp.type ? 1 : 0) + (fp.powerSource ? 1 : 0);
+    const fpRanks = fp.modelPriority && typeof fp.modelPriority === 'object'
+      ? Object.values(fp.modelPriority) : [];
+    const fpRank = fpRanks.length > 0 ? Math.min(...fpRanks) : NO_MODEL_RANK;
+    offerIndexCandidate(fingerprintIndexCandidates, key, filename, [
+      -specificity,
+      -(Number(fp.priority) || 0),
+      fpRank,
+      limitedPenalty,
+      -completeness,
+      i,
+    ]);
   }
 
   processedCount++;
+}
+
+for (const key of [...modelIndexCandidates.keys()].sort()) {
+  modelIndex[key] = modelIndexCandidates.get(key).filename;
+}
+for (const key of [...fingerprintIndexCandidates.keys()].sort()) {
+  fingerprintIndex[key] = fingerprintIndexCandidates.get(key).filename;
 }
 
 console.log(`[IR Extractor] Successfully compiled ${records.length} records.`);
