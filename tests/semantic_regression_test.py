@@ -9,7 +9,20 @@ regress while expanding support to every vendor:
 * each physical light endpoint keeps its own capabilities;
 * logical gang aliases always address the matching physical endpoint;
 * a physical multi-endpoint switch exposes every official gang;
-* single-endpoint virtual gangs still retain their logical count.
+* single-endpoint virtual gangs still retain their logical count;
+* enhanced hue/saturation uses cmd 0x0043 (not the legacy 0x0004);
+* color_temp_startup is never a 0x000A moveToColorTemp command;
+* inbound CCT/XY attribute rules match the light exposes (a CCT-only
+  light must not report XY and vice versa; RGB+CCT lights may do both);
+* every writable light expose has a corresponding outbound rule
+  (toZigbee, a Tuya datapoint, or a private-DP VM dispatch).
+
+The last four checks are known to fail against the current frozen IR
+(build_ir_frozen, generated before the generator fixes). They therefore
+run as XFAIL warnings by default so the baseline stays readable, and
+turn into hard assertions with Z2M_SEMANTIC_STRICT=1. Once the IR is
+regenerated with the fixes they should print PASS; at that point drop
+the xfail handling and make them unconditional.
 """
 from __future__ import annotations
 
@@ -27,6 +40,27 @@ ENDPOINT_CAP_STATE = 0x01
 ENDPOINT_CAP_BRIGHTNESS = 0x02
 ENDPOINT_CAP_COLOR_TEMP = 0x04
 ENDPOINT_CAP_COLOR_XY = 0x08
+
+# Known-broken-on-frozen-IR checks warn instead of failing unless strict.
+STRICT = os.environ.get("Z2M_SEMANTIC_STRICT", "").lower() in ("1", "true", "yes")
+
+
+def report_known_broken(name: str, violations: list[str], reason: str) -> None:
+    """Runnable assertion for a rule the frozen IR currently violates.
+
+    With no violations this is a plain PASS. With violations it is an
+    XFAIL warning by default and a hard failure under
+    Z2M_SEMANTIC_STRICT=1, so the check can be enforced as soon as the
+    generator/IR fix lands without editing this file first.
+    """
+    if not violations:
+        print(f"PASS: {name}")
+        return
+    detail = f"{name}: {len(violations)} violation(s), e.g. {violations[:10]}"
+    if STRICT:
+        raise AssertionError(detail)
+    print(f"XFAIL/WARN: {detail} -- {reason} "
+          "(set Z2M_SEMANTIC_STRICT=1 to hard-fail)")
 
 # These are representative definitions, not a vendor allowlist. The generic
 # assertions below scan all 4k+ official records.
@@ -78,10 +112,20 @@ def target_has_prefix(target: str, prefix: str) -> bool:
 def assert_color_capabilities_are_disjoint(records: list[dict]) -> None:
     bad_temp: list[str] = []
     bad_xy: list[str] = []
+    # Known frozen-IR violations, reported via report_known_broken():
+    legacy_enhanced_hue: list[str] = []
+    startup_as_move: list[str] = []
     for record in records:
         model = record.get("model", "")
         for rule in record.get("toZigbee", []):
             target = str(rule.get("target", ""))
+            if target_has_prefix(target, "color_temp_startup"):
+                # Startup color temperature is an attribute write
+                # (0x0300/0x4010), never the 0x000A moveToColorTemp
+                # command used for live color_temp changes.
+                if rule.get("cmd") == "0x000A":
+                    startup_as_move.append(f"{model}:{target}:{rule.get('cmd')}")
+                continue
             if target_has_prefix(target, "color_temp"):
                 # Official light_color_and_colortemp_via_color converters
                 # intentionally implement color temperature with moveToColor
@@ -89,15 +133,37 @@ def assert_color_capabilities_are_disjoint(records: list[dict]) -> None:
                 if (rule.get("cluster") != "0x0300" or
                         rule.get("cmd") not in ("0x0007", "0x000A")):
                     bad_temp.append(f"{model}:{target}:{rule.get('cmd')}")
-            if target == "color_xy" or target.startswith("color_xy_"):
-                if (rule.get("cluster") != "0x0300" or
-                        rule.get("cmd") not in ("0x0004", "0x0006", "0x0007")):
+            if (target in ("color_xy", "color") or
+                    target.startswith("color_xy_") or
+                    re.fullmatch(r"color_l[0-9]+", target)):
+                # Legal color commands: 0x0007 moveToColor (XY),
+                # 0x0006 hue/saturation, 0x0043 enhanced
+                # hue/saturation. The legacy enhanced value 0x0004 is
+                # no longer legal; it is the known frozen-IR violation.
+                if rule.get("cluster") == "0x0300" and rule.get("cmd") == "0x0004":
+                    legacy_enhanced_hue.append(f"{model}:{target}:{rule.get('cmd')}")
+                elif (rule.get("cluster") != "0x0300" or
+                        rule.get("cmd") not in ("0x0043", "0x0006", "0x0007")):
                     bad_xy.append(f"{model}:{target}:{rule.get('cmd')}")
     assert not bad_temp, (
         f"color_temp commands must use moveToColorTemp or official "
         f"via-color moveToColor: {bad_temp[:10]}"
     )
-    assert not bad_xy, f"color_xy commands must use moveToColor: {bad_xy[:10]}"
+    assert not bad_xy, (
+        f"color_xy commands must use moveToColor/hue-sat/enhanced-hue-sat "
+        f"(0x0007/0x0006/0x0043): {bad_xy[:10]}"
+    )
+    report_known_broken(
+        "enhanced hue/saturation cmd is 0x0043, not legacy 0x0004",
+        legacy_enhanced_hue,
+        "frozen IR still emits 0x0004 for enhanced hue; generator fix pending",
+    )
+    report_known_broken(
+        "color_temp_startup is not a 0x000A command",
+        startup_as_move,
+        "frozen IR still emits color_temp_startup as moveToColorTemp; "
+        "expected an attribute write instead",
+    )
 
 
 def assert_fixture_capabilities(records: list[dict]) -> None:
@@ -222,12 +288,133 @@ def assert_private_dp_state_routing(records: list[dict]) -> None:
     )
 
 
+def assert_inbound_cct_xy_match_exposes(records: list[dict]) -> None:
+    """Inbound CCT/XY rules must not contradict the light exposes.
+
+    Scoped to records with light exposes: remotes legitimately receive
+    color commands as actions, and RGB+CCT lights legitimately report
+    both. The violation is a one-sided light (CCT-only or XY-only)
+    carrying inbound attribute rules for the other family, which makes
+    the runtime publish a capability the device does not have.
+    """
+    violations: list[str] = []
+    for record in records:
+        names = {str(exp.get("name", ""))
+                 for exp in record.get("exposes", [])
+                 if isinstance(exp, dict) and exp.get("composite_type") == "light"}
+        if not names:
+            continue
+        inbound = [rule for rule in record.get("fromZigbee", [])
+                   if rule.get("cluster") == "0x0300" and
+                   rule.get("op") == "READ_ATTRIBUTE"]
+        has_ct_inbound = any(rule.get("target") == "color_temp" or
+                             rule.get("attr") == "0x0007" for rule in inbound)
+        has_xy_inbound = any(rule.get("target") in ("color_x", "color_y") or
+                             rule.get("attr") in ("0x0003", "0x0004")
+                             for rule in inbound)
+        model = record.get("model", "")
+        if has_ct_inbound and "color_temp" not in names:
+            violations.append(f"{model}:inbound color_temp without color_temp expose")
+        if has_xy_inbound and not (names & {"color_xy", "color_hs"}):
+            violations.append(f"{model}:inbound color_x/y without color_xy/color_hs expose")
+    report_known_broken(
+        "inbound CCT/XY rules match light exposes (mutually exclusive "
+        "for one-sided lights)",
+        violations,
+        "frozen IR adds color_temp+color_x+color_y inbound rules to "
+        "every color record regardless of exposes",
+    )
+
+
+def _light_family(target: str) -> str | None:
+    if target.startswith("color_temp_startup"):
+        return "color_temp_startup"
+    if target.startswith("color_temp"):
+        return "color_temp"
+    if (target.startswith("color_xy") or target.startswith("color_hs") or
+            target == "color" or re.fullmatch(r"color_(l[0-9]+|[0-9]+)", target)):
+        return "color_xy"
+    if target.startswith("brightness"):
+        return "brightness"
+    if re.match(r"(state|switch)(_|$)", target):
+        return "state"
+    return None
+
+
+def assert_light_exposes_have_rules(records: list[dict]) -> None:
+    """Every writable light expose needs an outbound rule.
+
+    A rule counts if it is a toZigbee entry, a Tuya datapoint, or a
+    private-DP VM dispatch string in the same family (color_hs and
+    color_xy are one family; color_temp_startup is distinct from
+    color_temp). When the expose names a physical endpoint, a
+    same-family rule on that endpoint (or endpoint 0, the
+    default/broadcast route) counts, which covers gang aliases such
+    as state_l4 serving property state_233 on endpoint 233.
+    """
+    light_names = ("state", "brightness", "color_temp",
+                   "color_temp_startup", "color_xy", "color_hs")
+    missing: list[str] = []
+    missing_by_name: dict[str, int] = defaultdict(int)
+    for record in records:
+        rules = [(str(rule.get("target", "")), int(rule.get("endpoint") or 0))
+                 for rule in record.get("toZigbee", [])]
+        rules += [(str(dp.get("target", "")), int(dp.get("endpoint") or 0))
+                  for dp in record.get("tuyaDatapoints", []) or []]
+        vm_targets = [str(ins.get("a")) for ins in record.get("toVm", []) or []
+                      if isinstance(ins, dict) and isinstance(ins.get("a"), str)]
+        endpoints = record.get("endpoints", {}) or {}
+        for exp in record.get("exposes", []):
+            if not isinstance(exp, dict) or exp.get("composite_type") != "light":
+                continue
+            name = str(exp.get("name", ""))
+            if name not in light_names:
+                continue
+            if not (int(exp.get("access") or 0) & 0x02):  # ACCESS_SET
+                continue
+            want = "color_xy" if name == "color_hs" else name
+            prop = str(exp.get("property", "") or "")
+            endpoint_name = str(exp.get("endpoint", "") or "")
+            expected_ep = endpoints.get(endpoint_name)
+            if expected_ep is None and endpoint_name.isdigit():
+                expected_ep = int(endpoint_name)
+            found = False
+            for target, endpoint in rules:
+                if _light_family(target) != want:
+                    continue
+                if expected_ep is not None:
+                    if endpoint in (0, int(expected_ep)):
+                        found = True
+                        break
+                elif target == prop or target in (want, "color"):
+                    found = True
+                    break
+            if not found and any(_light_family(t) == want for t in vm_targets):
+                found = True
+            if not found:
+                missing_by_name[name] += 1
+                missing.append(
+                    f"{record.get('model', '')}:{name}:{prop}"
+                    f"@{endpoint_name or '-'}"
+                )
+    summary = ", ".join(f"{k}={missing_by_name[k]}"
+                        for k in light_names if missing_by_name[k])
+    report_known_broken(
+        "every writable light expose has a corresponding rule",
+        missing,
+        "frozen IR drops most brightness/color/color_temp rules, "
+        f"leaving exposes with no outbound path (missing by expose: {summary})",
+    )
+
+
 def main() -> int:
     records = load_records()
     assert_color_capabilities_are_disjoint(records)
     assert_fixture_capabilities(records)
     assert_aliases_follow_endpoints(records)
     assert_private_dp_state_routing(records)
+    assert_inbound_cct_xy_match_exposes(records)
+    assert_light_exposes_have_rules(records)
     print(
         "PASS: semantic IR checks "
         f"(records={len(records)}, color/color_temp disjoint, "
