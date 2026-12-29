@@ -2,7 +2,7 @@
   "format": "z2m-esp32-manifest-v6",
   "version": "6.0.0",
   "ir_version": 6,
-  "generated_at": "2026-12-29T08:24:12.142Z",
+  "generated_at": "2026-12-29T08:40:46.661Z",
   "source": "zigbee-herdsman-converters",
   "source_version": "26.147.0",
   "bundle": "z2m_bundle.ndjson",
