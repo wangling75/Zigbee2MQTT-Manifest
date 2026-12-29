@@ -1385,6 +1385,14 @@ function propertyMatchesExpose(exposeProperty, baseProperty, exposeName) {
     }
     return actual === base || actual.startsWith(`${base}_`);
   }
+  // temperature_setpoint_hold (0x0023 enum) and
+  // temperature_setpoint_hold_duration (0x0024 uint16) are distinct
+  // attributes; the prefix match must not route the duration expose
+  // through the hold key (that produced duplicate target rules).
+  if (base === 'temperature_setpoint_hold') {
+    if (actual.startsWith('temperature_setpoint_hold_duration')) return false;
+    return actual === base || actual.startsWith(`${base}_`);
+  }
   return actual === base || actual.startsWith(`${base}_`);
 }
 
@@ -1684,14 +1692,23 @@ function classifyCategory(exposesList, descStr = '', clusterIds = new Set()) {
     propertyMatchesExpose(
       String(e && e.property || '').toLowerCase(), 'brightness',
       String(e && e.name || '').toLowerCase()));
-  const hasColorCapability = exposes.some(e => {
+  const hasColorExpose = exposes.some(e => {
     const prop = String(e && e.property || '').toLowerCase();
     const name = String(e && e.name || '').toLowerCase();
     return propertyMatchesExpose(prop, 'color_temp', name) ||
       colorExposeMatches(prop, name) ||
-      colorXYChildMatches(prop, name) ||
       /^(?:hue|saturation)(?:_|$)/.test(prop);
   });
+  // Bare x/y(/z) children are accelerometer axes on vibration/contact
+  // sensors (ZG-103Z); they only mean color coordinates inside a light
+  // composite or next to a real color/brightness capability.
+  const hasXYChild = exposes.some(e =>
+    colorXYChildMatches(
+      String(e && e.property || '').toLowerCase(),
+      String(e && e.name || '').toLowerCase()));
+  const hasColorCapability = hasColorExpose ||
+    (hasXYChild && (hasLightComposite || hasBrightnessCapability ||
+                    clusterIds.has(0x0300)));
   const hasStateSemantic = hasPropFamily(
     'state', 'switch',
     'position', 'cover', 'lock_state',
@@ -1724,8 +1741,19 @@ function classifyCategory(exposesList, descStr = '', clusterIds = new Set()) {
     if (hasBrightnessCapability) return 'dimmable_light';
     return 'on_off_light';
   }
-  if (clusterIds.has(0x0300) || hasColorCapability) return 'color_light';
-  if (clusterIds.has(0x0008) || hasBrightnessCapability) return 'dimmable_light';
+  if (hasColorCapability) return 'color_light';
+  // lightingColorCtrl (0x0300) alone does not make a color light:
+  // keypads, scene switches and power switches carry it as a client
+  // cluster to control other lights. Only an expose-less LED/light
+  // controller (dynamic endpoints, e.g. FLS-M) counts from the cluster.
+  if (clusterIds.has(0x0300) && !hasAction &&
+      !hasPropFamily('state', 'switch', 'vibration', 'contact', 'occupancy') &&
+      descHas('led', 'light')) return 'color_light';
+  if (hasBrightnessCapability) return 'dimmable_light';
+  if (clusterIds.has(0x0008) && !hasAction &&
+      !hasPropFamily('switch') && descHas('led', 'light', 'dimmer')) {
+    return 'dimmable_light';
+  }
   if (hasProp('water_leak', 'waterleak') || descHas('water leak', 'waterleak')) return 'water_leak_sensor';
   if (hasProp('smoke') || descHas('smoke detector', 'smoke alarm')) return 'smoke_sensor';
   if (clusterIds.has(0x0406) || hasProp('occupancy', 'presence', 'motion')) return 'occupancy_sensor';
@@ -1966,7 +1994,7 @@ function extractTuyaDatapoints(prep) {
     for (const probe of [true, 0, 1, 10, 100]) {
       let converted;
       try {
-        converted = conv.from(probe, { device: {} }, {}, () => {}, {});
+        converted = conv.from(probe, { device: {}, options: {} }, {}, () => {}, {});
       } catch {
         continue;
       }
@@ -1980,7 +2008,7 @@ function extractTuyaDatapoints(prep) {
   const safeProbeFrom = (conv, probe) => {
     if (!conv || typeof conv.from !== 'function') return undefined;
     try {
-      return conv.from(probe, { device: {} }, {}, () => {}, {});
+      return conv.from(probe, { device: {}, options: {} }, {}, () => {}, {});
     } catch {
       return undefined;
     }
@@ -2007,7 +2035,7 @@ function extractTuyaDatapoints(prep) {
 
     const tryFrom = code => {
       try {
-        return conv.from(code, { device: {} }, {}, () => {});
+        return conv.from(code, { device: {}, options: {} }, {}, () => {});
       } catch {
         return undefined;
       }
@@ -2015,7 +2043,7 @@ function extractTuyaDatapoints(prep) {
     const tryTo = value => {
       if (typeof conv.to !== 'function') return undefined;
       try {
-        return conv.to(value, { device: {}, state: { state: 'ON' } }, {});
+        return conv.to(value, { device: {}, options: {}, state: { state: 'ON' } }, {});
       } catch {
         return undefined;
       }
@@ -2064,7 +2092,12 @@ function extractTuyaDatapoints(prep) {
       // A numeric/enum converter coerces [1,2,3] to NaN/a number/undefined;
       // only a raw converter hands the byte array back.
       const numericIdentity = tryFrom(7) === 7 && tryTo(7) === 7;
-      if (!numericIdentity || exposeType === 'list' || exposeType === 'composite') {
+      // From-only numeric converters (e.g. ZMP1 DP3 position report)
+      // echo the raw probe but are value DPs; a numeric expose proves it.
+      const numericExpose = exposeType === 'numeric' &&
+        typeof tryFrom(10) === 'number';
+      if ((!numericIdentity && !numericExpose) ||
+          exposeType === 'list' || exposeType === 'composite') {
         return { datatype: 'raw', scale: 1.0, offset: 0.0, map: null,
           unsupported: 'composite_from' };
       }
@@ -2195,7 +2228,7 @@ function extractTuyaDatapoints(prep) {
       for (const label of candidates) {
         try {
           const converted = conv.to(
-            label, { device: {}, state: { state: 'ON' } }, {});
+            label, { device: {}, options: {}, state: { state: 'ON' } }, {});
           if (typeof converted === 'boolean') {
             sawBooleanTo = true;
             valueMap[label] = converted ? 1 : 0;
@@ -3550,12 +3583,32 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
   // wire path. Keys owned by a Tuya DP or the private-DP VM are already
   // represented and stay out of the audit.
   const auditedOutboundKeys = new Set();
+  // Universal converter keys attached to (almost) every definition by
+  // the official table. They are not device exposes; auditing them per
+  // device flooded the audit (107k rows) and made any count gate useless.
+  const genericOutboundKeys = new Set([
+    'scene_store', 'scene_recall', 'scene_add', 'scene_remove',
+    'scene_remove_all', 'scene_rename',
+    'read', 'write', 'command', 'zclcommand', 'reset',
+  ]);
   const auditUnsupportedOutbound = (key, officialKey) => {
     const name = String(key || '');
     if (!name || tuyaAllTargets.has(name) || auditedOutboundKeys.has(name)) return;
+    if (genericOutboundKeys.has(name)) return;
+    // A key with no matching expose is not a user-facing writable
+    // property (auxiliary converter keys such as on_time/transition on
+    // devices that do not expose them); only audit dropped writes that
+    // an expose actually promises.
+    const matchingExposes = exposes.filter(exp => {
+      const prop = String(exp && exp.property || '');
+      return prop === name || prop.startsWith(`${name}_`);
+    });
+    if (matchingExposes.length === 0) return;
     // A get-only key (access without the SET bit) is not a dropped write.
     const exp = exposeByProperty.get(name);
     if (exp && typeof exp.access === 'number' && (exp.access & 2) === 0) return;
+    if (matchingExposes.every(e =>
+        typeof e.access === 'number' && (e.access & 2) === 0)) return;
     auditedOutboundKeys.add(name);
     converterCoverageAudit.push({
       model: String(prep.model || ''),
@@ -3572,10 +3625,17 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
   const isArmedStateExpose = coverStateValues.some(value =>
     String(value).startsWith('system_is_'));
 
+  const addedTargets = new Set();
   function addRule(rule) {
     const key = `${rule.cluster}:${rule.target}:${rule.endpoint || 0}:${rule.op}:${rule.cmd || rule.attr || 0}`;
     if (addedKeys.has(key)) return;
+    // One wire rule per public target+endpoint: a second rule for the
+    // same target (different cluster/cmd/attr) leaves firmware dispatch
+    // undefined. First converter wins; later duplicates are dropped.
+    const targetKey = `${rule.target}:${rule.endpoint || 0}`;
+    if (addedTargets.has(targetKey)) return;
     addedKeys.add(key);
+    addedTargets.add(targetKey);
     rules.push(rule);
   }
 
@@ -3904,15 +3964,17 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
           } else if (String(officialKey || '').includes('analog_output')) {
             auditUnsupportedOutbound(key, officialKey);
           } else {
-            // goToLiftPercentage is 0x04; 0x05 is goToTiltValue.
-            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0102), cmd: hex16(0x04), scale: 1.0, coverInverted });
+            // ZCL Window Covering: goToLiftValue=0x04 (uint16),
+            // goToLiftPercentage=0x05 (uint8 percent).
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0102), cmd: hex16(0x05), scale: 1.0, coverInverted });
           }
         } else if (key === 'tilt') {
           if (tuyaAllTargets.has(target) || tuyaAllTargets.has('tilt')) {
             // Represented by the Tuya DP table.
           } else if (clusterIds.has(0x0102) || /^cover_/.test(String(officialKey || ''))) {
-            // goToTiltPercentage.
-            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0102), cmd: hex16(0x06), scale: 1.0, coverInverted });
+            // ZCL Window Covering: goToTiltValue=0x07 (uint16),
+            // goToTiltPercentage=0x08 (uint8 percent).
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0102), cmd: hex16(0x08), scale: 1.0, coverInverted });
           } else {
             auditUnsupportedOutbound(key, officialKey);
           }
@@ -4374,7 +4436,7 @@ for (let i = 0; i < defs.length; i++) {
   const isBattery = category.includes('sensor') || s.includes('battery') || clusterIds.has(0x0001);
   if (isBattery) flags |= 0x0002;
   if (Object.keys(endpoints).length > 1) flags |= 0x0004;
-  if (category === 'color_light' || clusterIds.has(0x0300)) flags |= 0x0008;
+  if (category === 'color_light') flags |= 0x0008;
   if (fromZigbeeIR.length > 0) flags |= 0x0010;
   const hasInbound = fromZigbeeIR.some(rule => !rule.ignore) ||
     tuyaDatapoints.some(dp => !dp.inboundUnsupported);
