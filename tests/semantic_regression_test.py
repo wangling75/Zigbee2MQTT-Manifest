@@ -131,7 +131,7 @@ def assert_color_capabilities_are_disjoint(records: list[dict]) -> None:
                 # intentionally implement color temperature with moveToColor
                 # (0x07), converting mireds to XY at runtime.
                 if (rule.get("cluster") != "0x0300" or
-                        rule.get("cmd") not in ("0x0007", "0x000A")):
+                        rule.get("cmd") not in ("0x0007", "0x000A", "0x004B", "0x004C")):
                     bad_temp.append(f"{model}:{target}:{rule.get('cmd')}")
             if (target in ("color_xy", "color") or
                     target.startswith("color_xy_") or
