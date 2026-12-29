@@ -104,7 +104,30 @@ DATATYPE_MAP = {
     "uint48": 11,
     "int24": 12,
     "bitmap16": 13,
-    "value": 14
+    "value": 14,
+    # Appended sign/width variants. Existing values must never be
+    # renumbered; uint24 previously fell through to the uint8 default
+    # and silently truncated 24-bit attributes.
+    "semi_prec": 17,
+    "int8": 18,
+    "uint24": 19,
+    "enum16": 20,
+    "bitmap8": 21,
+    "bitmap24": 22,
+    "bitmap32": 23,
+    "bitmap40": 24,
+    "bitmap48": 25,
+    "bitmap56": 26,
+    "bitmap64": 27,
+    "uint40": 28,
+    "uint56": 29,
+    "uint64": 30,
+    "int40": 31,
+    "int48": 32,
+    "int56": 33,
+    "int64": 34,
+    "char_str": 35,
+    "octet_str": 36,
 }
 
 # Semantic datatype variants are stored in the same byte for backwards
@@ -118,6 +141,15 @@ DATATYPE_PM25_IKEA = 16
 # the real ZCL datatype byte used by Write Attributes.
 ZCL_DATATYPE_MAP = {
     "no_data": 0x00,
+    "nodata": 0x00,
+    "data8": 0x08,
+    "data16": 0x09,
+    "data24": 0x0A,
+    "data32": 0x0B,
+    "data40": 0x0C,
+    "data48": 0x0D,
+    "data56": 0x0E,
+    "data64": 0x0F,
     "bool": 0x10,
     "boolean": 0x10,
     "bitmap8": 0x18,
@@ -126,6 +158,7 @@ ZCL_DATATYPE_MAP = {
     "bitmap32": 0x1B,
     "bitmap40": 0x1C,
     "bitmap48": 0x1D,
+    "bitmap56": 0x1E,
     "bitmap64": 0x1F,
     "uint8": 0x20,
     "uint16": 0x21,
@@ -145,12 +178,37 @@ ZCL_DATATYPE_MAP = {
     "int64": 0x2F,
     "enum8": 0x30,
     "enum16": 0x31,
-    "single_prec": 0x38,
-    "single_precision": 0x38,
-    "double_prec": 0x39,
-    "double_precision": 0x39,
+    # ZCL float types: 0x38 semi-precision, 0x39 single, 0x3A double.
+    # These were previously shifted down by one.
+    "semi_prec": 0x38,
+    "semi_precision": 0x38,
+    "semiprec": 0x38,
+    "half_prec": 0x38,
+    "single_prec": 0x39,
+    "single_precision": 0x39,
+    "singleprec": 0x39,
+    "double_prec": 0x3A,
+    "double_precision": 0x3A,
+    "doubleprec": 0x3A,
     "octet_str": 0x41,
+    "octetstr": 0x41,
     "char_str": 0x42,
+    "charstr": 0x42,
+    "long_octet_str": 0x43,
+    "longoctetstr": 0x43,
+    "long_char_str": 0x44,
+    "longcharstr": 0x44,
+    "tod": 0xE0,
+    "date": 0xE1,
+    "utc": 0xE2,
+    "cluster_id": 0xE8,
+    "clusterid": 0xE8,
+    "attribute_id": 0xE9,
+    "attributeid": 0xE9,
+    "bac_oid": 0xEA,
+    "ieee_addr": 0xF0,
+    "ieeeaddr": 0xF0,
+    "sec_key": 0xF1,
 }
 
 # Opcode enum
@@ -669,6 +727,21 @@ class BinaryBundleBuilderV4:
 
         self.model_index_entries.clear()
         self.fp_index_entries.clear()
+        # EndpointDesc carries the endpoint name as a uint16 string-table
+        # offset. Intern every endpoint name first (the distinct set is
+        # small) so offsets stay below 65535; truncating a late offset
+        # would point every such endpoint at the same wrong string.
+        for dev in self.records:
+            endpoints = dev.get("endpoints", {})
+            if not isinstance(endpoints, dict):
+                continue
+            for ep_name in endpoints:
+                offset = self.add_string(str(ep_name))
+                if offset > 0xFFFF:
+                    raise ValueError(
+                        f"endpoint name {ep_name!r} string offset {offset} "
+                        "exceeds the uint16 EndpointDesc limit"
+                    )
         data_buffer = bytearray()
         record_map = []  # (rec_offset, rec_len)
 
@@ -970,7 +1043,12 @@ class BinaryBundleBuilderV4:
 
             # 2. Endpoints (4 bytes each: ep_id, pad, name string offset)
             for ep_name, ep_id in endpoints.items():
-                name_off = min(self.add_string(str(ep_name)), 65535)
+                name_off = self.add_string(str(ep_name))
+                if name_off > 0xFFFF:
+                    raise ValueError(
+                        f"endpoint name {ep_name!r} string offset {name_off} "
+                        "exceeds the uint16 EndpointDesc limit"
+                    )
                 cap = to_int(endpoint_capabilities.get(str(ep_name), 0), 0)
                 if not cap:
                     cap = to_int(endpoint_capability_bits.get(str(to_int(ep_id, 1)), 0), 0)
@@ -990,7 +1068,13 @@ class BinaryBundleBuilderV4:
                 elif fz.get("op") == "COMMAND_EVENT":
                     op = OP_COMMAND_EVENT
 
-                dtype = DATATYPE_MAP.get(fz.get("datatype", "uint16"), 1)
+                datatype_name = str(fz.get("datatype") or "uint16").lower()
+                if datatype_name not in DATATYPE_MAP and op != OP_COMMAND_EVENT:
+                    raise ValueError(
+                        f"unknown fromZigbee datatype {datatype_name!r} for "
+                        f"{dev.get('model', '')} target={fz.get('target')}"
+                    )
+                dtype = DATATYPE_MAP.get(datatype_name, 1)
                 # Datatype 15 is the IKEA PM2.5 composite profile: it carries
                 # both the -1 sentinel and EU AQI buckets for the same raw
                 # value. Datatype 16 is the pm25-only sentinel variant.
@@ -1053,11 +1137,21 @@ class BinaryBundleBuilderV4:
                 scale = to_float(tz.get("scale", 1.0))
 
                 # v4 carries the ZCL datatype so writes are encoded correctly.
-                dtype = ZCL_DATATYPE_MAP.get(str(tz.get("datatype", "int16")).lower(), ZCL_DATATYPE_MAP["int16"])
+                datatype_name = str(tz.get("datatype") or "int16").lower()
+                if datatype_name not in ZCL_DATATYPE_MAP:
+                    raise ValueError(
+                        f"unknown toZigbee datatype {datatype_name!r} for "
+                        f"{dev.get('model', '')} target={tz.get('target')}"
+                    )
+                dtype = ZCL_DATATYPE_MAP[datatype_name]
+                # First reserved byte is a flags field mirroring the
+                # fromZigbee pad8 layout: bit 4 is meta.coverInverted.
+                # It was previously dropped for outbound cover rules.
+                tz_flags = 0x10 if tz.get("coverInverted") else 0
                 tz_bytes = struct.pack(
                     "<BBHHBBIfBBBB",
                     op, ep, cl, cmd, cmd_on, cmd_off, tgt_off, scale,
-                    dtype, 0, 0, 0
+                    dtype, tz_flags, 0, 0
                 )
                 data_buffer.extend(tz_bytes)
 
@@ -1074,6 +1168,15 @@ class BinaryBundleBuilderV4:
                     dtype = 3
                 elif dtype_str == "string":
                     dtype = 4
+                elif dtype_str == "bitmap":
+                    # Official Tuya DP type 5; previously fell through to
+                    # value (0) and was written as a 4-byte integer.
+                    dtype = 5
+                elif dtype_str != "value":
+                    raise ValueError(
+                        f"unknown Tuya DP datatype {dtype_str!r} for "
+                        f"{dev.get('model', '')} target={dp.get('target')}"
+                    )
 
                 # Bit 7 is the v8c inbound-unsupported flag. The low bits stay
                 # the official wire type so toZigbee keeps the correct encoding
@@ -1092,7 +1195,8 @@ class BinaryBundleBuilderV4:
                 # Byte 2 is the Tuya cluster command. Older v5 generators
                 # wrote zero here, which is the ZHC default (dataRequest).
                 send_command = 0x04 if to_int(dp.get("sendCommand", 0)) == 0x04 else 0x00
-                dp_bytes = struct.pack("<BBBBIffI", dp_id, dtype, send_command, 0,
+                dp_bytes = struct.pack("<BBBBIffI", dp_id, dtype, send_command,
+                                         to_int(dp.get("endpoint", 0), 0) & 0xFF,
                                          tgt_off, scale, offset, map_off)
                 data_buffer.extend(dp_bytes)
 
