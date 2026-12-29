@@ -13,6 +13,7 @@ import json
 import os
 import struct
 import sys
+import zlib
 from dataclasses import dataclass
 
 MAGIC = b"Z2MB"
@@ -125,6 +126,211 @@ def _validate_v12_expose_steps(raw: bytes, header: BundleHeader) -> None:
             raise ValueError(f"record {record_offset} step table is not parallel to exposes")
         if expose_end > record_len or step_end > record_len:
             raise ValueError(f"record {record_offset} expose/step table exceeds its record")
+
+
+def _validate_string_table(raw: bytes, header: BundleHeader) -> set[int]:
+    """Walk the length-prefixed string table; return valid offsets.
+
+    Layout (compiler add_string): offset 0 is a single NUL byte meaning
+    the empty/unconstrained string, then entries of <uint16 length +
+    UTF-8 bytes> tile the rest of the bundle exactly. Any referenced
+    offset must land on an entry start (or 0), never mid-string.
+    """
+    start = header.strings_offset
+    if start >= header.total_size:
+        raise ValueError("string table is empty or starts beyond the bundle")
+    if raw[start] != 0:
+        raise ValueError("string table does not start with the empty-string sentinel")
+    offsets = {0}
+    pos = start + 1
+    while pos < header.total_size:
+        if pos + 2 > header.total_size:
+            raise ValueError(f"string entry at {pos - start} has a truncated length prefix")
+        length = struct.unpack_from("<H", raw, pos)[0]
+        end = pos + 2 + length
+        if end > header.total_size:
+            raise ValueError(
+                f"string entry at {pos - start} (length {length}) overruns the bundle"
+            )
+        try:
+            raw[pos + 2:end].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"string entry at {pos - start} is not valid UTF-8") from exc
+        offsets.add(pos - start)
+        pos = end
+    if pos != header.total_size:
+        raise ValueError("string table does not tile exactly to the end of the bundle")
+    return offsets
+
+
+def _check_string_refs(offsets: set[int], values, label: str) -> None:
+    for value in values:
+        if value not in offsets:
+            raise ValueError(f"{label} references invalid string offset {value}")
+
+
+def _validate_indexes_and_string_refs(
+    raw: bytes, header: BundleHeader, string_offsets: set[int]
+) -> None:
+    """Index ordering, index/record ranges, and string-offset references.
+
+    Both indexes are binary-searched by the runtime, so entry hashes
+    must be non-decreasing (duplicates are retained and marked
+    ambiguous). String references are checked wherever the v12 layout
+    gives a confident field offset: record headers, declared-model
+    tables, semantic/state/endpoint-route/expose tables, fingerprint
+    constraints, and white-label rows. The per-record endpoint-name
+    uint16 is deliberately not checked: the compiler truncates it to
+    65535, so it is not a reliable string offset in current bundles.
+    """
+    records = raw[header.records_offset:header.records_offset + header.record_data_size]
+    unique_records: dict[int, int] = {}
+    for label, table_offset, count in (
+        ("model index", header.model_offset, header.model_count),
+        ("fingerprint index", header.fingerprint_offset, header.fingerprint_count),
+    ):
+        previous_hash = -1
+        for index in range(count):
+            entry_off = table_offset + index * INDEX_ENTRY_SIZE
+            entry_hash, _sec_hash, record_offset, record_len = struct.unpack_from(
+                "<IIII", raw, entry_off
+            )
+            if entry_hash < previous_hash:
+                raise ValueError(
+                    f"{label} is not sorted by hash at entry {index} "
+                    f"(0x{entry_hash:08X} after 0x{previous_hash:08X})"
+                )
+            previous_hash = entry_hash
+            if record_len == 0 or record_offset + record_len > header.record_data_size:
+                raise ValueError(
+                    f"{label} entry {index} record span "
+                    f"[{record_offset}, +{record_len}) exceeds the records section"
+                )
+            unique_records.setdefault(record_offset, record_len)
+            if label == "fingerprint index":
+                extra = struct.unpack_from("<Q", raw, entry_off + 24)[0]
+                if extra >= header.constraints_count:
+                    raise ValueError(
+                        f"fingerprint index entry {index} constraint index "
+                        f"{extra} out of range ({header.constraints_count})"
+                    )
+                constraint_record = struct.unpack_from(
+                    "<I", raw,
+                    header.constraints_offset + extra * FINGERPRINT_CONSTRAINT_SIZE + 4,
+                )[0]
+                if constraint_record != record_offset:
+                    raise ValueError(
+                        f"fingerprint index entry {index} and its constraint "
+                        f"{extra} disagree on the record offset"
+                    )
+
+    # Fingerprint constraints (56 bytes, compiler pack layout):
+    # date/sw string offsets at 8/12, ieee at 37, endpoint table
+    # index/count at 41/45, manufacturer/model strings at 48/52.
+    for index in range(header.constraints_count):
+        base = header.constraints_offset + index * FINGERPRINT_CONSTRAINT_SIZE
+        _check_string_refs(
+            string_offsets,
+            (struct.unpack_from("<I", raw, base + pos)[0]
+             for pos in (8, 12, 37, 48, 52)),
+            f"fingerprint constraint {index}",
+        )
+        endpoint_idx = struct.unpack_from("<I", raw, base + 41)[0]
+        if endpoint_idx + raw[base + 45] > header.endpoint_count:
+            raise ValueError(f"fingerprint constraint {index} endpoint range overflows")
+
+    # White-label rows (64 bytes): eight string offsets at 8..36,
+    # endpoint table index at 40, endpoint count at 59.
+    for index in range(header.white_label_count):
+        base = header.white_label_offset + index * 64
+        _check_string_refs(
+            string_offsets,
+            (struct.unpack_from("<I", raw, base + pos)[0]
+             for pos in (8, 12, 16, 20, 24, 28, 32, 36)),
+            f"white-label row {index}",
+        )
+        endpoint_idx = struct.unpack_from("<I", raw, base + 40)[0]
+        if endpoint_idx + raw[base + 59] > header.endpoint_count:
+            raise ValueError(f"white-label row {index} endpoint range overflows")
+
+    # Fingerprint endpoint constraints reference the flat cluster table.
+    for index in range(header.endpoint_count):
+        input_off, input_count, output_off, output_count = struct.unpack_from(
+            "<HHHH", raw, header.endpoint_offset + index * FINGERPRINT_ENDPOINT_SIZE
+        )
+        if (input_off + input_count > header.cluster_count or
+                output_off + output_count > header.cluster_count):
+            raise ValueError(f"endpoint constraint {index} cluster range overflows")
+
+    for record_offset, record_len in unique_records.items():
+        if record_len < 124:  # fixed v8..v12 extensions, see expose check
+            raise ValueError(f"record {record_offset} is shorter than v12 fixed extensions")
+        _check_string_refs(
+            string_offsets,
+            struct.unpack_from("<III", records, record_offset),
+            f"record {record_offset} header",
+        )
+        declared_offset, declared_count = struct.unpack_from(
+            "<II", records, record_offset + 20
+        )
+        tables = [
+            # (label, record-local offset, count, entry size, string positions)
+            ("declared-model", declared_offset, declared_count, 4, (0,)),
+        ]
+        semantic_offset, semantic_count, state_offset, state_count, \
+            route_offset, route_count = struct.unpack_from(
+                "<IIIIII", records, record_offset + 80
+            )
+        tables += [
+            ("semantic", semantic_offset, semantic_count, 32, (8, 28)),
+            ("state-route", state_offset, state_count, 12, (0,)),
+            ("endpoint-route", route_offset, route_count, 8, (0,)),
+        ]
+        exposes_offset, exposes_count = struct.unpack_from(
+            "<II", records, record_offset + 108
+        )
+        tables.append(
+            ("expose", exposes_offset, exposes_count, 40, (0, 4, 8, 12, 16, 20, 36))
+        )
+        for label, table_offset, count, entry_size, positions in tables:
+            if count == 0:
+                continue
+            if table_offset == 0 or table_offset + count * entry_size > record_len:
+                raise ValueError(
+                    f"record {record_offset} {label} table "
+                    f"[{table_offset}, +{count * entry_size}) exceeds its record"
+                )
+            _check_string_refs(
+                string_offsets,
+                (struct.unpack_from(
+                    "<I", records,
+                    record_offset + table_offset + entry * entry_size + pos,
+                )[0]
+                 for entry in range(count) for pos in positions),
+                f"record {record_offset} {label} table",
+            )
+
+
+def _validate_crc_field(raw: bytes, header: BundleHeader) -> str:
+    """CRC32 header field: 0 means unset (the compiler writes 0 today).
+
+    A non-zero value must be the CRC32 of the payload after the header
+    (the same span the embedded SHA-256 covers) or of the whole file
+    with the CRC field zeroed; anything else is a corrupt/foreign value
+    rather than a checksum this validator can trust.
+    """
+    if header.crc == 0:
+        return "unset"
+    payload_crc = zlib.crc32(raw[HEADER_SIZE:]) & 0xFFFFFFFF
+    # CRC field is the uint32 at header offset 40, before the SHA-256.
+    zeroed = raw[:40] + b"\x00\x00\x00\x00" + raw[44:]
+    whole_crc = zlib.crc32(zeroed) & 0xFFFFFFFF
+    if header.crc not in (payload_crc, whole_crc):
+        raise ValueError(
+            f"CRC32 field 0x{header.crc:08X} matches neither payload CRC32 "
+            f"0x{payload_crc:08X} nor whole-file CRC32 0x{whole_crc:08X}"
+        )
+    return "payload" if header.crc == payload_crc else "whole-file"
 
 
 def validate_bundle(bundle_path: str, manifest_path: str | None = None) -> dict:
@@ -277,6 +483,10 @@ def validate_bundle(bundle_path: str, manifest_path: str | None = None) -> dict:
             f"0x{header.capabilities:04X}"
         )
 
+    string_offsets = _validate_string_table(raw, header)
+    _validate_indexes_and_string_refs(raw, header, string_offsets)
+    crc_status = _validate_crc_field(raw, header)
+
     payload_hash = hashlib.sha256(raw[HEADER_SIZE:]).digest()
     if payload_hash != header.payload_sha256:
         raise ValueError("embedded payload SHA-256 does not match")
@@ -296,6 +506,9 @@ def validate_bundle(bundle_path: str, manifest_path: str | None = None) -> dict:
         "vm_program_count": header.vm_program_count,
         "vm_code_size": header.vm_code_size,
         "required_capability_mask": header.capabilities,
+        "string_table_entries": len(string_offsets) - 1,
+        "crc32_field": header.crc,
+        "crc32_status": crc_status,
     }
 
     if manifest_path:
@@ -354,7 +567,8 @@ def main() -> int:
         return 1
 
     print(json.dumps(result, indent=2, sort_keys=True))
-    print("PASS: Z2MB v12 layout, capabilities, VM metadata, and manifest")
+    print("PASS: Z2MB v12 layout, capabilities, VM metadata, string table, "
+          "index ordering, CRC field, and manifest")
     return 0
 
 
