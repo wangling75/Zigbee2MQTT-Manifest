@@ -2,7 +2,7 @@
   "ambiguous_model_count": 136,
   "bundle": "z2m_bundle.bin",
   "bundle_version": "12.0.0",
-  "bytes": 5356325,
+  "bytes": 5459033,
   "capability_summary": {
     "declarative_inbound": true,
     "declarative_outbound": true,
@@ -22,5 +22,5 @@
   "model_hash_collision_count": 0,
   "model_index_count": 6304,
   "search_algorithm": "binary_search_fnv1a_32",
-  "sha256": "1176c11e12620c65fa4f09a1565a89c95b0410ad905ebfafa843be6333e59837"
+  "sha256": "fc1fdf30e641479db08f30f273d6844200bd15bab950202742eae12af60d17ae"
 }
