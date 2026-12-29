@@ -2051,13 +2051,16 @@ function extractTuyaDatapoints(prep) {
 
     const fromTrue = tryFrom(true);
     const fromFalse = tryFrom(false);
+    const boolObj = v => (v && typeof v==='object' && !Array.isArray(v) && Object.values(v).length===1 && typeof Object.values(v)[0]==='boolean') ? Object.values(v)[0] : null;
+    if (boolObj(fromTrue)===false && boolObj(fromFalse)===true) return { datatype:'bool', scale:-1.0, offset:1.0, map:null };
+    if (boolObj(fromTrue)===true && boolObj(fromFalse)===false) return { datatype:'bool', scale:1.0, offset:0.0, map:null };
+    const _f1=tryFrom(1),_f0=tryFrom(0); const _b1=typeof _f1==='boolean'?_f1:boolObj(_f1); const _b0=typeof _f0==='boolean'?_f0:boolObj(_f0);
+    if (_b1!==null && _b0!==null && _b1!==_b0) return {datatype:'bool',scale:_b1?1.0:-1.0,offset:_b1?0.0:1.0,map:null};
     const invertedBool = fromTrue === false && fromFalse === true;
     if (invertedBool) {
       return { datatype: 'bool', scale: -1.0, offset: 1.0, map: null };
     }
-    if (typeof tryFrom(1) === 'boolean' && typeof tryFrom(0) === 'boolean') {
-      return { datatype: 'bool', scale: 1.0, offset: 0.0, map: null };
-    }
+
 
     // Typed probes recover the Tuya wire type (raw=0, string=3, bitmap=5)
     // that numeric probing can never distinguish from a plain value DP.
@@ -2254,7 +2257,7 @@ function extractTuyaDatapoints(prep) {
     // Collect labels from both directions so those DPs keep enum semantics.
     for (let code = 0; code <= 32; code++) {
       const converted = tryFrom(code);
-      if (typeof converted === 'string' && converted.length > 0) valueMap[converted] = code;
+      if (typeof converted === 'string' && converted.length > 0 && !(converted in valueMap)) valueMap[converted] = code;
       else if (converted && typeof converted === 'object' && !Array.isArray(converted)) {
         for (const value of Object.values(converted)) {
           if (typeof value === 'string' && value.length > 0 && value !== 'none') valueMap[value] = code;
@@ -2406,11 +2409,10 @@ function extractTuyaDatapoints(prep) {
     let modernUnsupported = null;
 
     if (datatype === 'value' && Array.isArray(item.scale) && item.scale.length >= 4) {
-      const [fromLow, fromHigh, toLow, toHigh] = item.scale.map(Number);
-      if (Number.isFinite(fromLow) && Number.isFinite(fromHigh) &&
-          Number.isFinite(toLow) && Number.isFinite(toHigh) && fromHigh !== fromLow) {
-        scale = (toHigh - toLow) / (fromHigh - fromLow);
-        offset = toLow - scale * fromLow;
+      const [logicalLow, logicalHigh, wireLow, wireHigh] = item.scale.map(Number);
+      if ([logicalLow,logicalHigh,wireLow,wireHigh].every(Number.isFinite) && wireHigh !== wireLow) {
+        scale = (logicalHigh - logicalLow) / (wireHigh - wireLow);
+        offset = logicalLow - scale * wireLow;
         if (!Number.isFinite(scale) || scale === 0) {
           scale = 1.0;
           offset = 0.0;
@@ -3388,10 +3390,13 @@ function probeCustomClusterConverter(fz, clusterDefinition, clusterId, definitio
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0402), attr: hex16(0x0000), datatype: 'int16', scale: 0.01, offset: 0.0, target: 'temperature' });
         } else if (clId === 0x0405) { // Humidity
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0405), attr: hex16(0x0000), datatype: 'uint16', scale: 0.01, offset: 0.0, target: 'humidity' });
+        } else if (clId === 0x0403) { addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0403), attr: hex16(0x0000), datatype: 'int16', scale: 1.0, offset: 0.0, target: 'pressure' });
+        } else if (clId === 0x0404) { addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0404), attr: hex16(0x0000), datatype: 'uint16', scale: 0.1, offset: 0.0, target: 'flow' });
+        } else if (clId === 0x0408) { addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0408), attr: hex16(0x0000), datatype: 'uint16', scale: 0.01, offset: 0.0, target: 'soil_moisture' });
         } else if (clId === 0x0406) { // Occupancy
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0406), attr: hex16(0x0000), datatype: 'uint8', scale: 1.0, offset: 0.0, target: 'occupancy' });
         } else if (clId === 0x0400) { // Illuminance
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0400), attr: hex16(0x0000), datatype: 'uint16', scale: 1.0, offset: 0.0, target: 'illuminance' });
+          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0400), attr: hex16(0x0000), datatype: 'uint16', scale: 1.0, offset: 0.0, target: 'illuminance', logScale: 1 });
         } else if (clId === 0x040D) { // msCO2
           // Official fz.co2: measuredValue is a SINGLE_PREC fraction of 1,000,000.
           // Floor after scaling to match ZHC exactly.
@@ -3427,7 +3432,7 @@ function probeCustomClusterConverter(fz, clusterDefinition, clusterId, definitio
           // genPowerCfg.batteryVoltage is uint16 in 100 mV units. The
           // legacy fz.battery publishes mV, so keep the official scale
           // on the correct 16-bit wire type.
-          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0001), attr: hex16(0x0020), datatype: 'uint16', scale: 100.0, offset: 0.0, target: 'voltage' });
+          addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0001), attr: hex16(0x0020), datatype: 'uint8', scale: 100.0, offset: 0.0, target: 'voltage', invalidValue: 255 });
         } else if (clId === 0x0B04) { // Electrical Measurement
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0B04), attr: hex16(0x050B), datatype: 'int16', scale: 1.0, offset: 0.0, target: 'power' });
           addRule({ op: 'READ_ATTRIBUTE', cluster: hex16(0x0B04), attr: hex16(0x0505), datatype: 'uint16', scale: 1.0, offset: 0.0, target: 'voltage' });
@@ -4013,13 +4018,13 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
           }
         } else if (key === 'system_mode') {
           if (!tuyaAllTargets.has(target)) {
-            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x001C), datatype: 'enum8', scale: 1.0 });
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0201), attr: hex16(0x001C), datatype: 'enum8', scale: 1.0, enumMap: {off:0,auto:1,cool:3,heat:4,emergency_heating:5,precooling:6,fan_only:7,dry:8,sleep:9} });
           }
         } else if (key === 'fan_mode') {
           if (tuyaAllTargets.has(target)) {
             // Represented by the Tuya DP table.
           } else if (clusterIds.has(0x0202) || officialKey === 'fan_mode') {
-            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0202), attr: hex16(0x0000), datatype: 'enum8', scale: 1.0 });
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0202), attr: hex16(0x0000), datatype: 'enum8', scale: 1.0, enumMap: {off:0,low:1,medium:2,high:3,on:4,auto:5,smart:6} });
           } else {
             // Vendor fan modes (manu cluster / custom converter) have no
             // standard fanMode attribute to write.
@@ -4043,7 +4048,7 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
           if (isDoorLock) {
             // closuresDoorLock setPinCode / setUserStatus / setUserType.
             // The user selector is a composite field of the same payload.
-            const cmd = key === 'pin_code' ? 0x04 : (key === 'user_enabled' ? 0x08 : 0x13);
+            const cmd = key === 'pin_code' ? 0x05 : (key === 'user_enabled' ? 0x09 : 0x14);
             addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0101),
               cmd: hex16(cmd), cmd_on: hex16(cmd), cmd_off: hex16(cmd), scale: 1.0 });
           } else {
@@ -4065,14 +4070,14 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
             auditUnsupportedOutbound(key, officialKey);
           }
         } else if (key === 'effect') {
-          const standardEffects = ['blink', 'breathe', 'okay', 'channel_change', 'finish_effect', 'stop_effect'];
+          const standardEffects = ['blink', 'breathe', 'okay', 'channel_change', 'finish_effect', 'stop_effect', 'colorloop'];
           const values = exposeValues('effect');
           if (tuyaAllTargets.has(target)) {
             // Represented by the Tuya DP table.
           } else if (officialKey === 'effect' ||
                      (values.length > 0 && values.every(value => standardEffects.includes(value)))) {
             // genIdentify triggerEffect.
-            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0003), cmd: hex16(0x40), cmd_on: hex16(0x40), cmd_off: hex16(0x40), scale: 1.0 });
+            addRule({ op: 'COMMAND', target, endpoint, cluster: hex16(0x0003), cmd: hex16(0x40), cmd_on: hex16(0x40), cmd_off: hex16(0x40), scale: 1.0 }); if (values.includes('colorloop')) addRule({ op:'COMMAND', target:'effect_colorloop', endpoint, cluster:hex16(0x0300), cmd:hex16(0x01), cmd_on:hex16(0x01), cmd_off:hex16(0x03), scale:1.0 });
           } else {
             // Hue/vendor effects live on manufacturer clusters.
             auditUnsupportedOutbound(key, officialKey);
@@ -4086,10 +4091,15 @@ function generateToZigbeeIR(prep, clusterIds, endpoints, exposes) {
                      (values.length > 0 && values.every(value => standardValues.includes(value)) &&
                       !clusterIds.has(0xFCC0))) {
             // genOnOff startUpOnOff (off=0, on=1, toggle=2, previous=255).
-            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0006), attr: hex16(0x4003), datatype: 'enum8', scale: 1.0 });
+            addRule({ op: 'WRITE_ATTRIBUTE', target, endpoint, cluster: hex16(0x0006), attr: hex16(0x4003), datatype: 'enum8', scale: 1.0, enumMap: {off:0,on:1,toggle:2,previous:255} });
           } else {
             auditUnsupportedOutbound(key, officialKey);
           }
+        } else if (/^(brightness|color_temp|hue|saturation)_(move|step|rate)$/.test(key) || key==='on_with_timed_off' || key==='alert') {
+          const fam = key.startsWith('color_temp')?'color_temp':key.split('_')[0];
+          const cl = fam==='brightness'?0x0008:(fam==='color_temp'||fam==='hue'||fam==='saturation')?0x0300:(key==='alert'?0x0003:0x0006);
+          const cmd = key==='alert'?0x40:key==='on_with_timed_off'?0x42:key.endsWith('_move')?(fam==='brightness'?0x01:fam==='color_temp'?0x4B:fam==='hue'?0x01:0x04):key.endsWith('_step')?(fam==='brightness'?0x02:fam==='color_temp'?0x4C:fam==='hue'?0x02:0x05):0x00;
+          addRule({ op:'COMMAND', target, endpoint, cluster:hex16(cl), cmd:hex16(cmd), cmd_on:hex16(cmd), cmd_off:hex16(cmd), scale:1.0 });
         } else {
           // preset (no ZCL attribute; converters remap setpoints/mode),
           // user (lock composite selector), child_lock and every other
@@ -4485,6 +4495,12 @@ for (let i = 0; i < defs.length; i++) {
         }));
   for (const entry of reporting) {
     if (entry.endpoint !== undefined) entry.endpoint = Number(entry.endpoint) & 0xFF;
+    const _t=String(entry.dataType||'').toLowerCase(); if (!/^(u?int(8|16|24|32|40|48|56|64)|single_prec|double_prec|single|double)$/.test(_t)) entry.change=0;
+  }
+  const seenRep = new Set();
+  for (let i = reporting.length - 1; i >= 0; i--) {
+    const e = reporting[i]; const k = [e.cluster,e.attr,e.endpoint].join('|');
+    if (seenRep.has(k)) reporting.splice(i,1); else seenRep.add(k);
   }
   if (officialConfigure.binds.length > 0) {
     for (const bind of officialConfigure.binds) {
